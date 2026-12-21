@@ -84,3 +84,7 @@ P50/P95/P99 de toutes les profondeurs de file.
 - Les vibrations ont un emplacement en attente sur le fil principal. La dernière amplitude gagne, impulsion de 100 ms maximum. Les changements de sortie audio sont regroupés sur 250 ms.
 - Pour chaque jeu SMB, 16 blocs de 512 Kio partagés, éviction du moins récemment utilisé, plus les lectures en cours. Une seule prélecture spéculative, ignorée si occupée. Les accès réseau sont sérialisés par fichier, hors verrou du cache. Une lecture incomplète échoue sans mise en cache.
 - Le fil du cœur copie la SRAM modifiée toutes les 45 s. Un seul écrivain, point de contrôle sauté si occupé. La fermeture attend cet écrivain puis réessaie. Le fichier temporaire est synchronisé et renommé après sauvegarde de la version précédente. Une copie de secours de taille correcte remplace une sauvegarde absente ou tronquée au chargement. Un échec final est signalé à l’écran. La taille ne détecte pas toute corruption.
+
+### 0.3.0
+
+Le fil principal gère le menu et la capture de manette. Un seul état visuel, remplacé par le dernier échantillon, et un maximum par fenêtre de calibration. La cible audio est un entier atomique lu par le rappel natif. Aucun tampon audio ne traverse JNI. La reprise utilise le travailleur série existant, une seule fois après perte réseau observée, avec expiration à 20 s. Les retours tardifs des codes de connexion annulés sont ignorés. La fermeture du serveur ferme aussi la requête active.

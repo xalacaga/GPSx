@@ -45,3 +45,60 @@ internal class DecoderWatchdog {
         return true
     }
 }
+
+internal data class SessionAdvice(
+    val samples: Int,
+    val issue: StreamHealth,
+    val networkP95: Int?,
+    val decoderP95: Int?,
+    val queueP95: Int?,
+    val suggestedAudio: Int?,
+) {
+    val ready get() = samples >= 30 && issue != StreamHealth.UNKNOWN
+    val recommendation get() = when {
+        !ready -> "Mesure en cours · ${samples.coerceAtMost(30)}/30 s utiles"
+        issue == StreamHealth.NETWORK -> "Réseau irrégulier · essayer 720p60 ou Ethernet"
+        issue == StreamHealth.VIDEO -> "Décodage en retard · essayer H.264 ou 720p60"
+        issue == StreamHealth.AUDIO && suggestedAudio != null -> "Coupures · essayer un tampon de $suggestedAudio ms"
+        issue == StreamHealth.AUDIO -> "Coupures · vérifier la sortie audio"
+        issue == StreamHealth.CADENCE -> "Cadence irrégulière · vérifier le mode 60 Hz"
+        else -> "Flux stable · conserver les réglages"
+    }
+    val summary get() = "P95 · RTT ${networkP95 ?: "—"} ms · décodage ${decoderP95 ?: "—"} ms · file ${queueP95 ?: "—"}"
+}
+
+internal fun sessionAdvice(samples: List<StreamSample>): SessionAdvice {
+    val recent = samples.takeLast(120).filter { it.tSeconds >= 5 }
+    val state = if (recent.size >= 30 && recent.last().videoFramesRendered > recent.first().videoFramesRendered)
+        health(recent) else StreamHealth.UNKNOWN
+    fun p95(values: List<Double>) = percentile(values, 95.0)?.let { kotlin.math.ceil(it).toInt() }
+    val target = recent.lastOrNull()?.audioTargetMs ?: -1
+    val increase = if (state == StreamHealth.AUDIO && target > 0) listOf(40, 60, 80).firstOrNull { it > target } else null
+    return SessionAdvice(
+        recent.size, state,
+        p95(recent.map { it.rttMs }.filter { it.isFinite() && it > 0 }),
+        p95(recent.map { it.videoDecodeLatencyMs }.filter { it.isFinite() && it > 0 }),
+        p95(recent.map { it.videoQueueDepth.toDouble() }.filter { it >= 0 }), increase,
+    )
+}
+
+/** One reconnect per manual start. Only a lost local link permits an automatic retry. */
+internal class LinkRecovery(private val original: String) {
+    private var used = false
+    private var lost: Long? = null
+
+    @Synchronized fun observe(transport: String, now: Long) {
+        if (transport == "none") lost = now
+    }
+
+    @Synchronized fun claim(now: Long, reason: Int, streaming: Boolean, local: Boolean): Boolean {
+        val loss = lost ?: return false
+        // Pylux ca87a49 STREAM_CONNECTION_UNKNOWN. Excludes remote disconnect, shutdown and auth.
+        if (used || !streaming || !local || reason != 10 || now - loss !in 0L..15_000L ||
+            (original != "wifi" && original != "ethernet")) return false
+        used = true
+        return true
+    }
+
+    fun restored(transport: String) = transport == original
+}

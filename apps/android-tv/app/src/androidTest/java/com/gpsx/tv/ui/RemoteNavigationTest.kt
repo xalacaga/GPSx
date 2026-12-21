@@ -143,4 +143,25 @@ class RemoteNavigationTest {
             assertEquals(original, row.fetchSemanticsNode().config[text])
         }
     }
+
+    @Test fun cloudAlternativesRequireAnExplicitChoiceAndBackCancels() {
+        composeRule.onNodeWithTag("console-ps5").performScrollTo().performClick()
+        composeRule.onNode(hasText("Cloud PS Plus") and hasClickAction()).performClick()
+        composeRule.onNodeWithTag("psn-local-sign-in").performScrollTo().assertIsDisplayed()
+        val secure = android.view.WindowManager.LayoutParams.FLAG_SECURE
+        composeRule.runOnIdle { assertTrue(composeRule.activity.window.attributes.flags and secure != 0) }
+        composeRule.onNodeWithTag("npsso-input").assertDoesNotExist()
+        composeRule.onNodeWithTag("psn-relay-sign-in").performScrollTo().performClick()
+        composeRule.onNodeWithText("Autoriser le relais externe").assertExists()
+        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+        composeRule.onNodeWithText("Autoriser le relais externe").assertDoesNotExist()
+        composeRule.onNodeWithTag("psn-manual").performScrollTo().performClick()
+        composeRule.onNodeWithTag("npsso-input").performScrollTo().assertIsDisplayed()
+        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+        composeRule.onNodeWithTag("npsso-input").assertDoesNotExist()
+        composeRule.onNodeWithTag("psn-local-sign-in").assertExists()
+        composeRule.onNode(hasText("Réglages") and hasClickAction()).performClick()
+        composeRule.onNodeWithText("Réglages PS5").assertIsDisplayed()
+        composeRule.runOnIdle { assertEquals(0, composeRule.activity.window.attributes.flags and secure) }
+    }
 }

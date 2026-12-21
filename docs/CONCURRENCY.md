@@ -92,3 +92,7 @@ Surface loss (backgrounding): the feeder pauses. Use `setOutputSurface` if a new
 - Rumble has one pending slot on the main thread. Latest amplitude wins with pulses capped at 100 ms. Audio route changes coalesce over 250 ms.
 - Each SMB game shares 16 blocks of 512 KiB with least-recently-used eviction, plus in-flight reads. One speculative read, skipped when busy. Network access is serialized per file outside the cache monitor. Incomplete reads fail without caching.
 - The core thread copies changed SRAM every 45 seconds. One writer, skip a checkpoint when busy. Close joins the writer and retries. The temporary file is flushed, synced and renamed after backing up the previous version. A size-matched backup is loaded for missing or truncated saves. Final failure produces a toast. Size checks cannot detect all corruption.
+
+### 0.3.0
+
+The main thread owns menu and pad capture. A single latest visual sample replaces the previous one and each calibration window retains one peak. The native audio callback reads one atomic target. Audio buffers never cross JNI. Recovery uses the existing serial worker once after observed network loss with a 20 s deadline. Cancelled sign-in codes ignore late callbacks. Closing the server also closes the active request.

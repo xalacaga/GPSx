@@ -121,9 +121,11 @@ class RemotePlayEngine(context: Context? = null) : AutoCloseable {
 
     /** Low-latency MediaCodec hints (on by default). Applies to the next session. */
     /** Shows the stream statistics over the picture; off unless chosen in Settings (owner request). */
+    private val overlay = androidx.compose.runtime.mutableStateOf(settings?.getBoolean("show_stream_stats", false) ?: false)
     var showStreamStats: Boolean
-        get() = settings?.getBoolean("show_stream_stats", false) ?: false
+        get() = overlay.value
         set(value) {
+            overlay.value = value
             settings?.edit()?.putBoolean("show_stream_stats", value)?.apply()
         }
 
@@ -153,10 +155,34 @@ class RemotePlayEngine(context: Context? = null) : AutoCloseable {
         }
 
     fun padRemoved(id: Int) {
-        zones.remove(id)
+        resetPad(id)
+        if (tools.testing?.deviceId == id) tools.inspect(null)
         rumble.clear(id)
     }
 
+    internal val tools = PlayTools()
+    private val faceMaps = mutableMapOf<Int, IntArray>()
+    fun remap(id: Int, mask: Int): Int {
+        val map = faceMaps[id] ?: return mask
+        val index = mask.countTrailingZeroBits()
+        return if (index < 4) map[index] else mask
+    }
+
+    fun cycleFace(id: Int, index: Int) {
+        require(index in 0..3)
+        val map = faceMaps.getOrPut(id) { IntArray(4) { 1 shl it } }
+        val other = map.indexOf(1 shl ((map[index].countTrailingZeroBits() + 1) % 4))
+        val old = map[index]
+        map[index] = map[other]
+        map[other] = old
+    }
+
+    fun resetPad(id: Int) {
+        faceMaps.remove(id)
+        zones.remove(id)
+    }
+
+    internal fun calibratePad(id: Int, percent: Int) { zones[id] = percent.coerceIn(0, 25) }
     private val zones = mutableMapOf<Int, Int>()
     fun deadZone(id: Int) = zones[id] ?: 0
     fun keepConnectedPads(ids: Set<Int>) { zones.keys.retainAll(ids) }
@@ -176,6 +202,27 @@ class RemotePlayEngine(context: Context? = null) : AutoCloseable {
     var audioTargetMs: Int
         get() = settings?.getInt("ps5_audio_target", 40)?.takeIf { it in listOf(25, 40, 60, 80) } ?: 40
         set(value) { settings?.edit()?.putInt("ps5_audio_target", value)?.apply() }
+
+    fun changeLiveAudio(ms: Int): Boolean {
+        if (ms !in listOf(25, 40, 60, 80) || !isStreaming()) return false
+        return runCatching { com.metallic.chiaki.lib.setAudioTargetMs(ms) }.isSuccess
+    }
+
+    fun calibrationReport(): String {
+        val transport = testRecorder?.networkInfo()?.transport ?: return "Mesure indisponible"
+        if (previousHealth() == StreamHealth.UNKNOWN) return "Lancez une partie PS5 pendant au moins 35 s sur ce réseau."
+        return settings?.getString("summary_$transport", null) ?: "Nouvelle mesure nécessaire."
+    }
+
+    fun resetCalibration() {
+        settings?.edit()?.apply {
+            for (type in listOf("wifi", "ethernet")) {
+                remove("summary_$type")
+                remove("advice_$type")
+                remove("advice_time_$type")
+            }
+        }?.apply()
+    }
 
     var qualityPreference: StreamQuality
         get() = StreamQuality.entries.find { it.name == settings?.getString("ps5_quality", null) } ?: StreamQuality.AUTO
@@ -411,7 +458,11 @@ class RemotePlayEngine(context: Context? = null) : AutoCloseable {
         launchSession(connectInfo, "Jeu cloud actif : $title.")
     }
 
-    private fun launchSession(connectInfo: ConnectInfo, streamingDetail: String) {
+    var recoverNetwork: Boolean
+        get() = settings?.getBoolean("ps5_recover_network", false) ?: false
+        set(value) { settings?.edit()?.putBoolean("ps5_recover_network", value)?.apply() }
+
+    private fun launchSession(connectInfo: ConnectInfo, streamingDetail: String, allowRetry: Boolean = true) {
         worker.execute {
             if (closed.get() || snapshot().phase != RemotePlayPhase.CONNECTING) return@execute
             try {
@@ -420,16 +471,24 @@ class RemotePlayEngine(context: Context? = null) : AutoCloseable {
                 runCatching { applyAudioApiPreference() }
                 runCatching { com.metallic.chiaki.lib.setAudioTargetMs(if (connectInfo.serviceType == null) audioTargetMs else 40) }
                 runCatching { setDecoderLowLatencyHints(decoderLowLatency) }
+                val recovery = if (allowRetry && recoverNetwork && connectInfo.serviceType == null) {
+                    com.gpsx.tv.diagnostics.LinkRecovery(testRecorder?.networkInfo()?.transport.orEmpty())
+                } else null
                 val newSession = Session(connectInfo, sessionLogFile?.absolutePath)
                 newSession.eventCallback = callback@{ event ->
                     if (closed.get() || synchronized(lock) { session !== newSession }) return@callback
                     when (event) {
                         ConnectedEvent -> {
                             publish(RemotePlayPhase.STREAMING, streamingDetail)
-                            beginTestRecording(connectInfo)
+                            beginTestRecording(connectInfo, recovery, allowRetry)
                         }
                         is LoginPinRequestEvent -> publish(RemotePlayPhase.LOGIN_PIN_REQUIRED, "PIN utilisateur PS5 requis.")
                         is QuitEvent -> {
+                            if (recovery != null && recovery.claim(android.os.SystemClock.elapsedRealtime(),
+                                    event.reason.value, isStreaming(), connectInfo.serviceType == null)) {
+                                worker.execute { recoverLink(newSession, connectInfo, recovery) }
+                                return@callback
+                            }
                             val label = event.reasonString?.takeIf(String::isNotBlank) ?: "Session terminée."
                             endReason = label
                             publish(if (event.reason.isError) RemotePlayPhase.FAILED else RemotePlayPhase.STOPPED, label)
@@ -616,7 +675,36 @@ class RemotePlayEngine(context: Context? = null) : AutoCloseable {
         finishTestRecording(digest)
     }
 
-    private fun beginTestRecording(connectInfo: ConnectInfo) {
+    private fun recoverLink(owner: Session, info: ConnectInfo, recovery: com.gpsx.tv.diagnostics.LinkRecovery) {
+        synchronized(lock) {
+            if (closed.get() || session !== owner || !isStreaming()) return
+            endReason = "Liaison locale perdue."
+            publish(RemotePlayPhase.CONNECTING, "Retour du réseau attendu · Retour pour annuler")
+        }
+        stopSession()
+        val deadline = android.os.SystemClock.elapsedRealtime() + 20_000
+        while (!closed.get() && snapshot().phase == RemotePlayPhase.CONNECTING) {
+            if (android.os.SystemClock.elapsedRealtime() >= deadline) {
+                publish(RemotePlayPhase.FAILED, "Réseau indisponible. Relancez la session PS5.")
+                return
+            }
+            if (recovery.restored(testRecorder?.networkInfo()?.transport.orEmpty()) &&
+                synchronized(lock) { surface?.isValid == true } && isSessionPortOpen(info.host, QUICK_PROBE_MILLIS)
+            ) {
+                if (!closed.get() && snapshot().phase == RemotePlayPhase.CONNECTING) {
+                    launchSession(info, "Session PS5 rétablie.", allowRetry = false)
+                }
+                return
+            }
+            Thread.sleep(500)
+        }
+    }
+
+    private fun beginTestRecording(
+        connectInfo: ConnectInfo,
+        recovery: com.gpsx.tv.diagnostics.LinkRecovery?,
+        allowRetry: Boolean,
+    ) {
         inputAgeMs = null
         val recorder = testRecorder ?: return
         endReason = "Arrêt demandé par l’utilisateur."
@@ -630,12 +718,13 @@ class RemotePlayEngine(context: Context? = null) : AutoCloseable {
                 probeWorker.scheduleWithFixedDelay({ latest.set(probeConnectMillis(host)) }, 2, 10, TimeUnit.SECONDS)
             }
             val owner = session
-            val watchdog = if (probeHost != null && connectInfo.videoProfile.codec == Codec.H265 && codecPreference == CodecPreference.AUTO) {
+            val watchdog = if (allowRetry && probeHost != null && connectInfo.videoProfile.codec == Codec.H265 && codecPreference == CodecPreference.AUTO) {
                 com.gpsx.tv.diagnostics.DecoderWatchdog()
             } else null
             sampling =
                 sampler.scheduleWithFixedDelay(
                     {
+                        recovery?.observe(recorder.networkInfo().transport, android.os.SystemClock.elapsedRealtime())
                         metrics()?.let {
                             val route = audioRouteLabel(it.audioDeviceId)
                             synchronized(lock) {
@@ -667,7 +756,7 @@ class RemotePlayEngine(context: Context? = null) : AutoCloseable {
         }
         stopSession()
         if (!closed.get() && snapshot().phase == RemotePlayPhase.CONNECTING) {
-            launchSession(info.copy(videoProfile = info.videoProfile.copy(codec = Codec.H264)), "Stream PS5 actif (repli H.264).")
+            launchSession(info.copy(videoProfile = info.videoProfile.copy(codec = Codec.H264)), "Stream PS5 actif (repli H.264).", allowRetry = false)
         }
     }
 
@@ -681,7 +770,9 @@ class RemotePlayEngine(context: Context? = null) : AutoCloseable {
         runCatching {
             testRecorder?.consoleAdvice()?.let { (transport, hint) ->
                 if (transport == "wifi" || transport == "ethernet") {
+                    val report = testRecorder.advice()
                     settings?.edit()?.putString("advice_$transport", hint.name)
+                        ?.putString("summary_$transport", report.recommendation + " · " + report.summary)
                         ?.putLong("advice_time_$transport", System.currentTimeMillis())?.apply()
                 }
             }

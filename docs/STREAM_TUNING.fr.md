@@ -69,3 +69,23 @@ UNKNOWN — Les boutons réservés par Android, le pavé, les vibrations et les 
 ## Mesures hors ligne du 21 décembre 2026
 
 FACT — Sur l’émulateur Google TV API 36 x86_64, le rejeu de 30 lots de 1 000 entrées après cinq lots de chauffe passe de 3 131 à 2 294 ns par entrée en médiane et de 8 657 à 8 748 ns au P95. Six appels JNI deviennent deux. Le P95 ne montre pas de gain. Recherche JVM sur 50 000 titres synthétiques, même requête « mega » et même chauffe, médiane de 38,5 à 6,3 ms et P95 de 57,2 à 11,1 ms. Construction de l’index de 55 à 200 ms, déplacée hors du fil principal. Un seul passage comparatif. Ces chiffres ne prédisent ni la latence de jeu ni les performances du GP520.
+
+## 0.3.0 · Utilisation et diagnostic
+
+FACT — En plein écran, Retour ou Menu ouvre les commandes rapides. Sur manette, utilisez Créer + Options, ou View + Menu avec le réglage Xbox par défaut. L’ouverture remet les entrées à zéro. La partie continue. Reprendre ferme le panneau et Quitter arrête la session. Le tampon modifié en jeu ne vaut que pour la session. Un remplissage ou un retrait de son peut être audible.
+
+FACT — Dans Manettes, sélectionnez Tester et calibrer. Utilisez la télécommande pendant la capture. Lâchez les sticks pendant trois secondes. Sans cinq mesures distinctes couvrant au moins 500 ms, ou si un axe dépasse 20 %, le réglage reste inchangé. Le seuil proposé ajoute un point au maximum observé arrondi au supérieur. Les échanges des quatre touches de façade et la zone morte sont propres à la connexion. Sur Xbox, maintenez le bouton affecté au clic tactile et déplacez le stick droit pour simuler un geste.
+
+FACT — Le bilan est calculé sur au plus 120 échantillons récents. Il faut au moins 30 mesures après chauffe et des images présentées. Il apparaît dans Réglages PS5 et Diagnostics. Le conseil de débit concerne la prochaine session. La reconnexion, désactivée par défaut, ne vise que la console locale après perte réseau observée dans les 15 dernières secondes et erreur de transport compatible. GPSx attend jusqu’à 20 secondes le même type de réseau, une Surface et le port de la console. Une tentative sans réveil, annulable par Retour. Le type de réseau ne garantit pas la même borne Wi-Fi. Le cloud et les arrêts explicites sont exclus.
+
+### Compte PlayStation Plus
+
+FACT — Un nouveau compte est enregistré dans le stockage chiffré uniquement après réception d’un catalogue structuré depuis le moteur. Un catalogue vide valide suffit. Ce contrôle ne confirme pas l’abonnement ni la possibilité de lancer un titre. Une réponse invalide ne remplace pas le compte enregistré. Après une erreur, réessayez avec le compte existant ou reconnectez-vous. Une erreur explicite d’autorisation pendant la réservation rouvre la connexion. Un simple 401 lors de la libération d’une ancienne partie ne suffit pas.
+
+Le transfert local existant passe en HTTP clair. Utilisez uniquement un réseau privé de confiance. Le relais externe reçoit le secret et exige une confirmation distincte. La saisie manuelle est masquée. Les codes expirent après dix minutes au maximum. Retour ou le passage en arrière-plan ferme la saisie et le serveur local. Les captures Android sont bloquées pendant l’écran de connexion. Aucun mot de passe PlayStation ne doit être saisi dans GPSx.
+
+### Vérification hors ligne
+
+FACT — Tests du 21 décembre 2026 sur émulateur Google TV API 36 x86_64 en mode avion. Le rejeu synthétique de la logique audio avec une source régulière à 48 kHz, blocs de 5 ms, quatre séries de 120 000 appels, conserve 40 ms avec la cible fixe. Le nouveau réglage suit 40, 80 puis 25 ms, sans sous-alimentation comptabilisée. Le remplissage peut produire du silence. Rejeu également exécuté sous ASan. Aucun gain de latence revendiqué.
+
+UNKNOWN — Aucune authentification Sony réelle, session PS5, mesure GP520, manette physique ou liaison Bluetooth testée pour cette version. Les valeurs de batterie et les axes dépendent du pilote.

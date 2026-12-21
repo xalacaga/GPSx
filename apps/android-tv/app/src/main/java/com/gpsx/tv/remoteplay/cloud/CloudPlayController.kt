@@ -29,6 +29,9 @@ enum class CloudResolution(val lines: Int, val width: Int, val label: String) {
 
 data class CloudSnapshot(
     val signedIn: Boolean = false,
+    val savedAccount: Boolean = false,
+    val checkingAccount: Boolean = false,
+    val accountIssue: AccountIssue? = null,
     val loading: Boolean = false,
     val provisioning: Boolean = false,
     /** Game being provisioned, shown by the launch screen; empty when no launch is in progress. */
@@ -63,13 +66,15 @@ class CloudPlayController(context: Context, private val engine: RemotePlayEngine
     private val closed = AtomicBoolean(false)
     private var sslReady = false
     private var listener: ((CloudSnapshot) -> Unit)? = null
-    private var snapshot = CloudSnapshot()
+    private var snapshot = CloudSnapshot(checkingAccount = true)
 
     init {
         worker.execute {
             if (tokenStore.load() != null) {
-                update { copy(signedIn = true, detail = "Compte PlayStation connecté.") }
+                update { copy(savedAccount = true, detail = "Ouverture du catalogue enregistré…") }
                 refreshCatalogOnWorker(forceRefresh = false)
+            } else {
+                update { copy(checkingAccount = false) }
             }
         }
     }
@@ -91,19 +96,16 @@ class CloudPlayController(context: Context, private val engine: RemotePlayEngine
             update { copy(detail = "Jeton NPSSO invalide : il doit contenir 64 caractères environ.") }
             return false
         }
-        worker.execute {
-            if (!tokenStore.save(npsso)) {
-                update { copy(detail = "Impossible d’enregistrer le jeton dans le stockage chiffré.") }
-                return@execute
-            }
-            runCatching { cloudCatalogInvalidateCache(catalogDir.absolutePath) }
-            update { copy(signedIn = true, detail = "Compte PlayStation connecté.") }
-            refreshCatalogOnWorker(forceRefresh = true)
-        }
+        if (closed.get() || snapshot().checkingAccount) return false
+        update { copy(checkingAccount = true, accountIssue = null, detail = "Vérification du compte PlayStation…") }
+        worker.execute { refreshCatalogOnWorker(forceRefresh = true, candidate = npsso) }
         return true
     }
 
     fun signOut() {
+        if (closed.get() || snapshot().checkingAccount || snapshot().loading) return
+        cancelProvisioning.set(true)
+        update { copy(checkingAccount = true, signedIn = false, games = emptyList(), detail = "Déconnexion…") }
         worker.execute {
             tokenStore.clear()
             regionPreferences.edit().clear().commit()
@@ -113,6 +115,9 @@ class CloudPlayController(context: Context, private val engine: RemotePlayEngine
     }
 
     fun refreshCatalog() {
+        val current = snapshot()
+        if (closed.get() || current.loading || current.checkingAccount || current.provisioning) return
+        update { copy(loading = true, checkingAccount = !signedIn, detail = "Nouvelle vérification…") }
         worker.execute { refreshCatalogOnWorker(forceRefresh = true) }
     }
 
@@ -123,13 +128,16 @@ class CloudPlayController(context: Context, private val engine: RemotePlayEngine
     }
 
     fun play(game: CloudGame) {
-        if (!game.playable || snapshot().provisioning) return
+        if (!game.playable || !snapshot().signedIn || snapshot().loading || snapshot().provisioning) return
         cancelProvisioning.set(false)
         update { copy(provisioning = true, launchingTitle = game.name, launchArtUrl = game.artUrl, detail = "Réservation d’un serveur pour ${game.name}…") }
         worker.execute {
             val npsso = tokenStore.load()
             if (npsso == null) {
-                update { copy(provisioning = false, launchingTitle = "", signedIn = false, detail = "Reconnectez votre compte PlayStation.") }
+                update {
+                    copy(provisioning = false, launchingTitle = "", signedIn = false, savedAccount = false,
+                        games = emptyList(), launchArtUrl = "", detail = "Reconnectez votre compte PlayStation.")
+                }
                 return@execute
             }
             ensureSsl()
@@ -177,7 +185,7 @@ class CloudPlayController(context: Context, private val engine: RemotePlayEngine
                 if (attempt == null) return true
                 if (attempt.err == 0) return false
                 val message = attempt.errorMessage.orEmpty()
-                return provisioningFailureLabel(message) == message.take(200)
+                return !requiresNewLogin(message) && provisioningFailureLabel(message) == message.take(200)
             }
             var retry = 0
             while (retry < PROVISION_RETRIES && failedWithoutKnownReason(result) && !cancelProvisioning.get() && !closed.get()) {
@@ -187,8 +195,20 @@ class CloudPlayController(context: Context, private val engine: RemotePlayEngine
                 if (!cancelProvisioning.get() && !closed.get()) result = provision()
             }
             if (result == null || result.err != 0 || result.serverIp.isEmpty()) {
+                // A plain allocation 401 is also seen while a previous game is being released.
+                // Only an explicit account rejection should reopen the sign-in screen here.
+                if (requiresNewLogin(result?.errorMessage.orEmpty()) && !cancelProvisioning.get()) {
+                    update {
+                        copy(signedIn = false, savedAccount = true, provisioning = false, games = emptyList(),
+                            launchingTitle = "", launchArtUrl = "", accountIssue = AccountIssue.EXPIRED,
+                            detail = AccountIssue.EXPIRED.label)
+                    }
+                    return@execute
+                }
                 val reason =
-                    result?.errorMessage?.takeIf(String::isNotBlank)?.let(::provisioningFailureLabel)
+                    result?.errorMessage?.takeIf(String::isNotBlank)?.let { text ->
+                        provisioningFailureLabel(text).takeUnless { it == text.take(200) }
+                    }
                         ?: result?.let { ErrorCode(it.err).toString() }
                         ?: "le moteur natif a échoué"
                 update { copy(provisioning = false, launchingTitle = "", detail = "Échec de la réservation : $reason") }
@@ -247,31 +267,49 @@ class CloudPlayController(context: Context, private val engine: RemotePlayEngine
         worker.shutdown()
     }
 
-    private fun refreshCatalogOnWorker(forceRefresh: Boolean) {
-        val npsso = tokenStore.load()
+    private fun refreshCatalogOnWorker(forceRefresh: Boolean, candidate: String? = null) {
+        val npsso = candidate ?: tokenStore.load()
         if (npsso == null) {
-            update { copy(signedIn = false, loading = false) }
+            update { copy(signedIn = false, loading = false, checkingAccount = false, savedAccount = false,
+                games = emptyList(), detail = "Reconnectez votre compte PlayStation.") }
             return
         }
-        update { copy(loading = true, detail = "Chargement du catalogue cloud…") }
+        update { copy(loading = true, accountIssue = null, detail = "Vérification du catalogue PlayStation Plus…") }
+        // Never consult another account's cached catalog during replacement.
+        val directory = if (candidate == null) catalogDir else File(appContext.cacheDir, "cloud-account-check")
+        if (candidate != null) runCatching { cloudCatalogInvalidateCache(directory.absolutePath) }
         ensureSsl()
-        catalogDir.mkdirs()
+        directory.mkdirs()
         val error = arrayOfNulls<String>(1)
         val json =
             runCatching {
                 cloudCatalogFetchUnified(
                     npsso,
-                    regionPreferences.getString(KEY_LOCALE, null) ?: defaultLocale(),
-                    catalogDir.absolutePath,
+                    if (candidate != null) defaultLocale() else regionPreferences.getString(KEY_LOCALE, null) ?: defaultLocale(),
+                    directory.absolutePath,
                     forceRefresh,
                     error,
                 )
             }.getOrNull()
-        val catalog = json?.let(::parseCloudCatalog)
+        if (candidate != null) runCatching { cloudCatalogInvalidateCache(directory.absolutePath) }
+        if (closed.get()) return
+        val catalog = json?.let { parseCloudCatalog(it, requireGames = true) }
         if (catalog == null) {
-            val reason = error[0]?.takeIf(String::isNotBlank)?.take(200) ?: "réponse invalide"
-            update { copy(loading = false, detail = "Catalogue indisponible : $reason") }
+            val issue = accountIssue(error[0])
+            update {
+                copy(loading = false, checkingAccount = false, accountIssue = issue, detail = issue.label,
+                    signedIn = signedIn && issue != AccountIssue.EXPIRED,
+                    games = if (issue == AccountIssue.EXPIRED) emptyList() else games)
+            }
             return
+        }
+        if (candidate != null) {
+            if (!tokenStore.save(candidate)) {
+                update { copy(loading = false, checkingAccount = false, detail = "Stockage chiffré indisponible. Réessayez.") }
+                return
+            }
+            regionPreferences.edit().clear().commit()
+            runCatching { cloudCatalogInvalidateCache(catalogDir.absolutePath) }
         }
         regionPreferences.edit()
             .apply { if (catalog.settledLocale.isNotEmpty()) putString(KEY_LOCALE, catalog.settledLocale) }
@@ -283,8 +321,12 @@ class CloudPlayController(context: Context, private val engine: RemotePlayEngine
         update {
             copy(
                 loading = false,
+                checkingAccount = false,
+                savedAccount = true,
+                signedIn = true,
+                accountIssue = null,
                 games = catalog.games,
-                warning = catalog.warning.take(300),
+                warning = if (catalog.warning.isBlank()) "" else "Catalogue partiel. Actualisez pour réessayer.",
                 detail = "$playable jeux jouables dans le catalogue cloud.",
             )
         }
@@ -319,3 +361,24 @@ class CloudPlayController(context: Context, private val engine: RemotePlayEngine
         const val PROVISION_RETRIES = 3
     }
 }
+
+enum class AccountIssue(val label: String) {
+    EXPIRED("Session PlayStation refusée ou expirée. Reconnectez-vous."),
+    NETWORK("Service inaccessible. Vérifiez le réseau puis réessayez."),
+    LIMITED("Trop de tentatives. Patientez avant de réessayer."),
+    UNAVAILABLE("Catalogue indisponible. Réessayez sans supprimer votre compte."),
+}
+
+/** Native error details may contain private data. Only fixed labels reach the UI. */
+internal fun accountIssue(error: String?): AccountIssue {
+    val text = error.orEmpty().lowercase(Locale.ROOT)
+    return when {
+        "429" in text || "rate limit" in text -> AccountIssue.LIMITED
+        "401" in text || requiresNewLogin(text) || "unauthorized" in text -> AccountIssue.EXPIRED
+        listOf("timeout", "timed out", "resolve host", "network", "connect to", "offline").any { it in text } -> AccountIssue.NETWORK
+        else -> AccountIssue.UNAVAILABLE
+    }
+}
+
+internal fun requiresNewLogin(message: String): Boolean =
+    message.contains("AUTHORIZATION_FAILED", ignoreCase = true) || message.contains("invalid_grant", ignoreCase = true)

@@ -133,6 +133,7 @@ internal class QuitChord {
 
 private data class PlatformControllerState(
     var buttons: Int = 0,
+    var xboxTouch: Boolean = false,
     var hat: Int = 0,
     var digitalL2: Boolean = false,
     var digitalR2: Boolean = false,
@@ -155,6 +156,8 @@ class ControllerMapper(
     private val deadZone: (Int) -> Int = { 0 },
     private val onSubmitted: (Int, Long) -> Unit = { _, _ -> },
     private val viewAsTouch: () -> Boolean = { false },
+    private val remap: (Int, Int) -> Int = { _, mask -> mask },
+    private val openMenu: () -> Unit = {},
 ) {
     private val touch = PadContacts()
     private val controllers = mutableMapOf<Int, PlatformControllerState>()
@@ -196,7 +199,7 @@ class ControllerMapper(
                 return isDpadKey(event.keyCode)
             }
             if (mask == SONY_HID_TRIGGER_KEY) return true
-            state.buttons = if (pressed) state.buttons or mask else state.buttons and mask.inv()
+            state.buttons = updateButton(state.buttons, remap(event.deviceId, mask), pressed)
             logButtons(event, rawHid, state)
             emit(event.deviceId, event.eventTime * 1_000_000L, state)
             return true
@@ -205,12 +208,14 @@ class ControllerMapper(
             KeyEvent.KEYCODE_BUTTON_L2 -> state.digitalL2 = pressed
             KeyEvent.KEYCODE_BUTTON_R2 -> state.digitalR2 = pressed
             else -> {
-                val mask = androidKeyToPs5Button(event.device?.vendorId ?: 0, event.keyCode, viewAsTouch())
+                val vendor = event.device?.vendorId ?: 0
+                val mask = androidKeyToPs5Button(vendor, event.keyCode, viewAsTouch())
+                if (vendor == 0x045e && mask == Ps5ButtonMask.TOUCHPAD) state.xboxTouch = pressed
                 if (mask == null) {
                     if (pressed && KeyEvent.isGamepadButton(event.keyCode)) logPad("unmapped button code ${event.keyCode} scan 0x${event.scanCode.toString(16)}")
                     return false
                 }
-                state.buttons = if (pressed) state.buttons or mask else state.buttons and mask.inv()
+                state.buttons = updateButton(state.buttons, remap(event.deviceId, mask), pressed)
             }
         }
         logButtons(event, rawHid, state)
@@ -273,7 +278,14 @@ class ControllerMapper(
         return true
     }
 
+    private fun updateButton(buttons: Int, mask: Int, down: Boolean) = if (down) buttons or mask else buttons and mask.inv()
+
     private fun emit(deviceId: Int, eventTimeNs: Long, state: PlatformControllerState) {
+        val menuChord = Ps5ButtonMask.CREATE or Ps5ButtonMask.OPTIONS
+        if (state.buttons and menuChord == menuChord) {
+            openMenu()
+            return
+        }
         if (quitChord.update(deviceId, state.buttons)) {
             main.removeCallbacks(quitIfStillHeld)
             main.postDelayed(quitIfStillHeld, QUIT_CHORD_HOLD_MILLIS)
@@ -286,10 +298,11 @@ class ControllerMapper(
             triggerValue(state.r2, state.digitalR2),
             state.leftX,
             state.leftY,
-            state.rightX,
-            state.rightY,
+            if (state.xboxTouch) 0 else state.rightX,
+            if (state.xboxTouch) 0 else state.rightY,
             eventTimeNs,
         )?.let {
+            if (state.xboxTouch) touch.virtual(deviceId, state.rightX, state.rightY) else touch.clearVirtual(deviceId)
             touch.applyTo(it)
             sink(it)
             onSubmitted(deviceId, eventTimeNs / 1_000_000L)
@@ -383,12 +396,31 @@ private val TOUCH_ACTIONS = setOf(
 /** One physical touch surface at a time, two contacts, in PS5 coordinates. */
 internal class PadContacts {
     private var owner: Int? = null
+    private var virtualOwner: Int? = null
+    private var nextId = 32
+    private var virtualId = 32
+
+    fun clearVirtual(id: Int) {
+        if (virtualOwner == id) clear(id)
+    }
+
+    fun virtual(device: Int, x: Int, y: Int) {
+        if (owner != null && owner != device) return
+        if (virtualOwner != device) {
+            virtualId = nextId
+            nextId = if (nextId == 126) 32 else nextId + 1
+        }
+        virtualOwner = device
+        contacts.clear()
+        add(device, virtualId, (1f + x / 32767f) / 2f, (1f + y / 32767f) / 2f)
+    }
     private val contacts = ArrayList<com.metallic.chiaki.lib.ControllerTouch>(2)
 
     fun clear(id: Int? = null) {
         if (id == null || id == owner) {
             contacts.clear()
             owner = null
+            virtualOwner = null
         }
     }
 

@@ -32,7 +32,8 @@ class LocalTokenServer(
 ) : AutoCloseable {
     private val secret = newSecret()
     private val closed = AtomicBoolean(false)
-    private var server: ServerSocket? = null
+    @Volatile private var server: ServerSocket? = null
+    @Volatile private var activeClient: Socket? = null
 
     /**
      * Binds on [bindHost] and returns the URL to show in the QR code, or null when no local network
@@ -54,7 +55,10 @@ class LocalTokenServer(
     }
 
     override fun close() {
-        if (closed.compareAndSet(false, true)) runCatching { server?.close() }
+        if (closed.compareAndSet(false, true)) {
+            runCatching { server?.close() }
+            runCatching { activeClient?.close() }
+        }
     }
 
     private fun serve(socket: ServerSocket) {
@@ -70,13 +74,17 @@ class LocalTokenServer(
                 } catch (_: IOException) {
                     break
                 }
+            activeClient = client
             client.use {
+                if (closed.get() || System.nanoTime() >= deadline) return@use
                 when (val outcome = runCatching { handle(it) }.getOrDefault(Outcome.Ignored)) {
                     is Outcome.Token -> token = outcome.value
                     Outcome.WrongPath -> wrongPaths++
                     Outcome.Ignored -> Unit
                 }
             }
+            activeClient = null
+            if (System.nanoTime() >= deadline) token = null
         }
         runCatching { socket.close() }
         if (closed.compareAndSet(false, true)) onFinish(token)
@@ -228,8 +236,8 @@ class LocalTokenServer(
 
         private fun donePage(): String =
             "<!doctype html><html lang=\"fr\"><head><meta charset=\"utf-8\">" +
-                "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>GPSx – connecté</title>" +
-                "<style>$STYLE</style></head><body><main><h1><b>G</b>PSx · c’est fait</h1>" +
-                "<p>Le jeton a été envoyé à la TV. Vous pouvez fermer cette page.</p></main></body></html>"
+                "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>GPSx – envoi terminé</title>" +
+                "<style>$STYLE</style></head><body><main><h1><b>G</b>PSx · envoi terminé</h1>" +
+                "<p>La TV vérifie le compte. Consultez le résultat sur son écran. Vous pouvez fermer cette page.</p></main></body></html>"
     }
 }

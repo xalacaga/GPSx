@@ -89,13 +89,20 @@ class StreamTestRecorder(context: Context) {
             liveHint = health(samples.takeLast(10).filter { it.tSeconds >= 5 })
         }
 
+    internal fun advice(): SessionAdvice {
+        val window = synchronized(lock) { samples.takeLast(120) }
+        return sessionAdvice(window)
+    }
+
     /** Only use settled console sessions that ended on the same transport type. */
     internal fun consoleAdvice(): Pair<String, StreamHealth>? = synchronized(lock) {
         val context = active ?: return null
         if (context.sessionKind != "console") return null
         val window = samples.takeLast(120).filter { it.tSeconds >= 5 }
         if (window.size < 30 || context.network.transport != networkInfo().transport) return null
-        context.network.transport to health(window)
+        val result = sessionAdvice(window)
+        if (!result.ready) return null
+        context.network.transport to result.issue
     }
 
     fun finish(endReason: String, logDigest: List<LogDigestEntry> = emptyList()) {

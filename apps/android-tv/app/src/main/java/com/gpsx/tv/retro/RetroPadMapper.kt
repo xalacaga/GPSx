@@ -82,6 +82,7 @@ class RetroPadMapper(
     private val ports: Int = 4,
 ) {
     var deadZone: (Int) -> Int = { 0 }
+    var remap: (Int, Int) -> Int = { _, mask -> mask }
 
     private class Pad(val port: Int) {
         var keyL2 = false
@@ -128,7 +129,8 @@ class RetroPadMapper(
                     if (pressed && event.repeatCount == 0) logPad("retro P${pad.port + 1} unmapped code ${event.keyCode} scan 0x${event.scanCode.toString(16)}")
                     return isGamepad(event)
                 }
-                pad.buttons = if (pressed) pad.buttons or mask else pad.buttons and mask.inv()
+                val mapped = remap(event.deviceId, mask)
+                pad.buttons = if (pressed) pad.buttons or mapped else pad.buttons and mapped.inv()
             }
         }
         if (event.repeatCount == 0) {

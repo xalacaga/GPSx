@@ -1,6 +1,7 @@
 package com.gpsx.tv.ui
 
 import android.view.KeyEvent
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -45,5 +46,27 @@ class CloudLaunchScreenTest {
         instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER)
         composeRule.waitForIdle()
         assertEquals(1, cancels)
+    }
+
+    @Test fun quickMenuAndPadIsolation() {
+        val engine = com.gpsx.tv.remoteplay.RemotePlayEngine()
+        var resumed = false
+        var stopped = false
+        try {
+            engine.cycleFace(1, 0)
+            assertEquals(2, engine.remap(1, 1))
+            assertEquals(1, engine.remap(1, 2))
+            assertEquals(1, engine.remap(2, 1))
+            engine.padRemoved(1)
+            assertEquals(1, engine.remap(1, 1))
+            composeRule.setContent { GpsxTheme { QuickMenu(engine, { resumed = true }, { stopped = true }) } }
+            composeRule.onNodeWithTag("quick-resume").assertIsFocused().performClick()
+            assertEquals(true, resumed)
+            assertEquals(false, stopped)
+            composeRule.onNodeWithText("Statistiques").performClick()
+            assertEquals(true, engine.showStreamStats)
+        } finally {
+            engine.close()
+        }
     }
 }

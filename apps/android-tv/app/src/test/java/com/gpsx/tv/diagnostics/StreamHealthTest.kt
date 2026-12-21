@@ -42,4 +42,31 @@ class StreamHealthTest {
         val visible = DecoderWatchdog()
         repeat(15) { assertEquals(false, visible.check(true, 10, 1, 2)) }
     }
+
+    @Test fun calibrationIgnoresWarmupAndMissingTelemetry() {
+        assertEquals(false, sessionAdvice(good).ready)
+        val window = good.map { it.copy(tSeconds = it.tSeconds + 5, audioTargetMs = 40, videoDecodeLatencyMs = 7.2) }
+        val measured = sessionAdvice(window)
+        assertEquals(true, measured.ready)
+        assertEquals(8, measured.decoderP95)
+        assertEquals(null, measured.queueP95)
+        assertEquals(false, sessionAdvice(window.map { it.copy(videoFramesRendered = 0) }).ready)
+        assertEquals(60, sessionAdvice(window.dropLast(1) + window.last().copy(audioUnderflows = 2)).suggestedAudio)
+    }
+
+    @Test fun reconnectIsBoundedToConfirmedLocalLoss() {
+        val policy = LinkRecovery("wifi")
+        assertEquals(false, policy.claim(1000, 10, true, true))
+        policy.observe("none", 1500)
+        assertEquals(false, policy.claim(1600, 10, true, false))
+        assertEquals(false, policy.claim(1600, 10, false, true))
+        for (reason in listOf(1, 3, 11, 12, 13)) assertEquals(false, policy.claim(1600, reason, true, true))
+        assertEquals(true, policy.claim(1600, 10, true, true))
+        assertEquals(false, policy.claim(1601, 10, true, true))
+        assertEquals(false, policy.restored("ethernet"))
+        assertEquals(true, policy.restored("wifi"))
+        val old = LinkRecovery("ethernet")
+        old.observe("none", 100)
+        assertEquals(false, old.claim(16000, 10, true, true))
+    }
 }

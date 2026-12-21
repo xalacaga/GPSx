@@ -69,3 +69,23 @@ UNKNOWN — System-reserved buttons, touch, rumble and driver variations need US
 ## Offline evidence on 2026-12-21
 
 FACT — Google TV API 36 x86_64 emulator replay of 30 batches of 1,000 inputs after five warm-up batches changed median time from 3,131 to 2,294 ns per event and P95 from 8,657 to 8,748 ns. JNI calls fell from six to two. P95 shows no improvement. JVM search on 50,000 synthetic titles with the same “mega” query and warm-up changed median time from 38.5 to 6.3 ms and P95 from 57.2 to 11.1 ms. Index construction rose from 55 to 200 ms and moved off the main thread. One comparative run. These figures do not predict gameplay latency or GP520 performance.
+
+## 0.3.0 · Controls and diagnosis
+
+FACT — In fullscreen playback, Back or Menu opens quick controls. On a controller use Create + Options, or View + Menu with the default Xbox mapping. Opening the panel neutralizes input while the game continues. Resume closes the panel and Quit stops the session. A live audio target applies only to that session. Refilling or trimming audio may be audible.
+
+FACT — In Controllers, select Test and calibrate. Use the TV remote while capturing. Release both sticks for three seconds. Fewer than five distinct observations spanning 500 ms, or movement above 20%, leaves the setting unchanged. The suggested dead zone adds one point to the peak rounded up. Face-button swaps and dead zones are scoped to one connection. On Xbox hold the button mapped to touchpad click and move the right stick to simulate a gesture.
+
+FACT — The report uses at most 120 recent samples. At least 30 post-warmup observations and advancing frame counts are required. Find it in PS5 settings and Diagnostics. Bitrate advice applies to the next session. Optional reconnect defaults off. Only a local console stream with a compatible transport error and observed network loss within 15 seconds qualifies. GPSx waits up to 20 seconds for the same transport type, a Surface and a reachable console port. One attempt without waking the console, cancellable with Back. Matching transport does not guarantee the same Wi-Fi access point. Cloud and explicit stops are excluded.
+
+### PlayStation Plus account
+
+FACT — A new account is committed to encrypted storage only after the engine returns a structured catalog. An empty games array is valid. This does not verify subscription status or the ability to launch a title. Invalid responses leave the saved account unchanged. Retry a stored account or sign in again after an error. Explicit authorization failure while reserving a server reopens sign-in. A 401 alone during a previous allocation release is insufficient.
+
+The existing local transfer uses cleartext HTTP. Use a trusted private network only. The external relay receives the secret and requires separate confirmation. Manual entry is masked. Codes expire after at most ten minutes. Back or backgrounding closes input and the local server. Android screen capture is blocked on the sign-in screen. Never type a PlayStation password into GPSx.
+
+### Offline validation
+
+FACT — Tests on 2026-12-21 used a Google TV API 36 x86_64 emulator in airplane mode. Synthetic audio logic replay with steady 48 kHz input in 5 ms blocks, four runs of 120,000 callbacks, kept 40 ms with a fixed target. Live adjustment tracked 40, 80 and 25 ms with no counted underflows. Refilling can produce silence. The replay also ran under ASan. No latency gain claimed.
+
+UNKNOWN — No real Sony authentication, PS5 session, GP520 measurement, physical controller or Bluetooth link was tested for this version. Battery readings and axes depend on the driver.

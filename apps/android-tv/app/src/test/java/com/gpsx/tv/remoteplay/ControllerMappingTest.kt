@@ -108,4 +108,27 @@ class ControllerMappingTest {
         surface.applyTo(released)
         assertEquals(listOf(-1, -1), released.touches.map { it.id.toInt() })
     }
+
+    @Test fun driftCalibrationRejectsMovementAndInsufficientHistory() {
+        val window = DriftWindow()
+        assertNull(window.suggestion())
+        repeat(8) { window.observe(it * 100L, -1200, 0, 40, 0) }
+        assertEquals(5, window.suggestion())
+        window.observe(900, 0, 10000, 0, 0)
+        assertNull(window.suggestion())
+    }
+
+    @Test fun xboxVirtualSwipeHasAStableContactUntilRelease() {
+        val surface = PadContacts()
+        fun contact() = com.metallic.chiaki.lib.ControllerState().also { surface.applyTo(it) }.touches.first()
+        surface.virtual(1, -32767, 0)
+        val start = contact()
+        surface.virtual(1, 32767, 0)
+        assertEquals(start.id, contact().id)
+        assertEquals(1919, contact().x.toInt())
+        surface.clearVirtual(1)
+        assertEquals(-1, contact().id.toInt())
+        surface.virtual(1, 0, 0)
+        assertEquals(false, start.id == contact().id)
+    }
 }

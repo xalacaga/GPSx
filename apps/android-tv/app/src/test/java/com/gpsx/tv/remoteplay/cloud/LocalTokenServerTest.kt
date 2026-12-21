@@ -104,4 +104,22 @@ class LocalTokenServerTest {
         assertEquals("a b+c", LocalTokenServer.formField("x=1&npsso=a+b%2Bc", "npsso"))
         assertNull(LocalTokenServer.formField("x=1", "npsso"))
     }
+
+    @Test fun cancellingClosesAnIncompleteRequest() {
+        val finished = java.util.concurrent.atomic.AtomicBoolean(false)
+        val server = LocalTokenServer(onFinish = { finished.set(true) })
+        try {
+            val url = java.net.URI(server.start("127.0.0.1", "127.0.0.1")!!)
+            java.net.Socket("127.0.0.1", url.port).use { client ->
+                client.soTimeout = 2000
+                client.getOutputStream().write("GET /".toByteArray())
+                server.close()
+                val eof = try { client.getInputStream().read() } catch (_: java.net.SocketException) { -1 }
+                assertEquals(-1, eof)
+                assertTrue(!finished.get())
+            }
+        } finally {
+            server.close()
+        }
+    }
 }

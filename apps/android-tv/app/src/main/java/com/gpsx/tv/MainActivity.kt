@@ -36,9 +36,16 @@ class MainActivity : ComponentActivity(), android.hardware.input.InputManager.In
             deadZone = remotePlayEngine::deadZone,
             onSubmitted = remotePlayEngine::recordSubmission,
             viewAsTouch = { remotePlayEngine.xboxViewAsTouch },
+            remap = remotePlayEngine::remap,
+            openMenu = { remotePlayEngine.tools.toggleMenu() },
         )
         retroSession = RetroSession(applicationContext)
         retroSession.padMapper.deadZone = remotePlayEngine::deadZone
+        retroSession.padMapper.remap = remotePlayEngine::remap
+        remotePlayEngine.tools.onOpen = {
+            controllerMapper.reset()
+            remotePlayEngine.submitControllerState(com.metallic.chiaki.lib.ControllerState())
+        }
         getSystemService(android.hardware.input.InputManager::class.java).registerInputDeviceListener(this, null)
         setContent {
             GpsxTheme {
@@ -57,6 +64,13 @@ class MainActivity : ComponentActivity(), android.hardware.input.InputManager.In
             return true
         }
         val streaming = streamingWithFreshPads()
+        val tools = remotePlayEngine.tools
+        if (!streaming && tools.inspectKey(event)) return true
+        if (streaming && event.keyCode == KeyEvent.KEYCODE_MENU) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) tools.toggleMenu()
+            return true
+        }
+        if (streaming && tools.menu) return super.dispatchKeyEvent(event)
         if (gameController && event.keyCode == KeyEvent.KEYCODE_BUTTON_MODE) {
             return if (streaming) controllerMapper.key(event) else true
         }
@@ -78,12 +92,13 @@ class MainActivity : ComponentActivity(), android.hardware.input.InputManager.In
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean =
-        if (streamingWithFreshPads() && controllerMapper.touchpad(event)) true else super.dispatchTouchEvent(event)
+        if (streamingWithFreshPads() && !remotePlayEngine.tools.menu && controllerMapper.touchpad(event)) true else super.dispatchTouchEvent(event)
 
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean =
         when {
             retroSession.isPlaying && retroSession.padMapper.motion(event) -> true
-            streamingWithFreshPads() && (controllerMapper.touchpad(event) || controllerMapper.motion(event)) -> true
+            remotePlayEngine.tools.inspectMotion(event) -> true
+            streamingWithFreshPads() && !remotePlayEngine.tools.menu && (controllerMapper.touchpad(event) || controllerMapper.motion(event)) -> true
             else -> super.dispatchGenericMotionEvent(event)
         }
 
@@ -92,6 +107,7 @@ class MainActivity : ComponentActivity(), android.hardware.input.InputManager.In
         val streaming = remotePlayEngine.isStreaming()
         if (streaming != mapperSawStream) {
             controllerMapper.reset()
+            remotePlayEngine.tools.menu = false
             mapperSawStream = streaming
         }
         return streaming

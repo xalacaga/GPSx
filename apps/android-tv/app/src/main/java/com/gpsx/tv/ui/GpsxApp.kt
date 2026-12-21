@@ -238,12 +238,19 @@ fun GpsxApp(engine: RemotePlayEngine, retroSession: RetroSession) {
 
     StreamDisplayMode(active = fullscreenStream || retroGame.phase == RetroPhase.PLAYING)
 
-    BackHandler(enabled = fullscreenStream) {
-        dispatch(UiAction.StopDemo)
+    val tools = engine.tools
+    LaunchedEffect(fullscreenStream, state.destination) {
+        if (!fullscreenStream) tools.menu = false
+        if (state.destination != Destination.CONTROLLERS) tools.inspect(null)
     }
+    BackHandler(enabled = fullscreenStream) { tools.toggleMenu() }
 
     BackHandler(enabled = !fullscreenStream && state.destination != Destination.HOME) {
-        dispatch(UiAction.Navigate(Destination.HOME))
+        when {
+            tools.testing != null -> tools.inspect(null)
+            state.destination == Destination.SESSION && remote.phase == RemotePlayPhase.CONNECTING -> engine.stop()
+            else -> dispatch(UiAction.Navigate(Destination.HOME))
+        }
     }
 
     // A cloud launch (server reservation, stream connection, first picture) takes tens of seconds
@@ -277,7 +284,7 @@ fun GpsxApp(engine: RemotePlayEngine, retroSession: RetroSession) {
     // MainActivity hands them to the game before they reach the UI.
     var tabFocusRequest by remember { mutableStateOf(0) }
     fun switchTab(step: Int): Boolean {
-        if (fullscreenStream || cloudLaunchVisible || retroScreenVisible) return false
+        if (fullscreenStream || cloudLaunchVisible || retroScreenVisible || tools.testing != null) return false
         // Inside a console's environment L1/R1 move between its tabs, elsewhere between top-bar items.
         val tabs = environment?.let(Destination::tabsOf) ?: Destination.topLevel
         val next = tabs.getOrNull(tabs.indexOf(state.destination) + step) ?: return true
@@ -368,6 +375,12 @@ fun GpsxApp(engine: RemotePlayEngine, retroSession: RetroSession) {
                         }
                     }
                 }
+            }
+            if (fullscreenStream && tools.menu && !cloudLaunchVisible) {
+                QuickMenu(engine, onResume = { tools.menu = false }, onStop = {
+                    tools.menu = false
+                    dispatch(UiAction.StopDemo)
+                })
             }
             if (retroScreenVisible) {
                 RetroPlayScreen(retroGame, retroSession)
@@ -806,6 +819,16 @@ private fun Ps5SettingsScreen(state: AppUiState, engine: RemotePlayEngine, dispa
     var streamStats by remember { mutableStateOf(engine.showStreamStats) }
     ScreenFrame("", "Réglages PS5", "Remote Play et Cloud PS Plus · appliqués à la session suivante.") {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            var recovery by remember { mutableStateOf(engine.recoverNetwork) }
+            SettingRow("Reconnexion PS5", "Après perte du réseau local · une tentative sous 20 s", yesNo(recovery)) {
+                recovery = !recovery
+                engine.recoverNetwork = recovery
+            }
+            var calibration by remember { mutableStateOf(engine.calibrationReport()) }
+            SettingRow("Bilan automatique PS5", calibration, "Réinitialiser") {
+                engine.resetCalibration()
+                calibration = engine.calibrationReport()
+            }
             SettingRow("Qualité PS5", "Auto selon la session précédente · 60 fps · * expérimental", state.quality.label) {
                 dispatch(UiAction.CycleQuality)
             }
@@ -931,7 +954,7 @@ private fun SessionScreen(
                 }
                 if (fullscreen && showFullscreenHint) {
                     Text(
-                        "Quitter : Retour, ou L1 + R1 + Options maintenus 1 s",
+                        "Menu : Retour ou Créer + Options · Quitter : L1 + R1 + Options 1 s",
                         color = SoftWhite,
                         fontSize = 11.sp,
                         modifier =
@@ -1186,6 +1209,10 @@ internal fun LabeledInput(
             onValueChange = onValueChange,
             singleLine = true,
             textStyle = MaterialTheme.typography.bodyMedium.copy(color = SoftWhite),
+            keyboardOptions = if (secret) androidx.compose.foundation.text.KeyboardOptions(
+                keyboardType = androidx.compose.ui.text.input.KeyboardType.Password,
+                autoCorrectEnabled = false,
+            ) else androidx.compose.foundation.text.KeyboardOptions.Default,
             visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None,
             modifier =
                 Modifier.fillMaxWidth()
@@ -1225,6 +1252,11 @@ private fun ControllersScreen(
     onOpenBluetooth: () -> Unit,
 ) {
     val responsive = LocalResponsiveLayout.current
+    val testing = engine.tools.testing
+    if (testing != null) {
+        PadInspector(engine, testing)
+        return
+    }
     ScreenFrame(
         "Entrées",
         stringResource(R.string.controller_screen_title),
@@ -1282,19 +1314,22 @@ private fun ControllersScreen(
                 rumble = !rumble
                 engine.vibrations = rumble
             }
-            SettingRow("Xbox · bouton View", "Échange View et Partage si Android transmet Partage", if (swapView) "Clic pavé tactile" else "Créer") {
+            SettingRow("Xbox · bouton View", "Maintenez le clic tactile et déplacez le stick droit pour glisser", if (swapView) "Clic pavé tactile" else "Créer") {
                 swapView = !swapView
                 engine.xboxViewAsTouch = swapView
             }
             controllers.forEach { controller ->
                 val id = controller.deviceId
+                FocusButton("Tester et calibrer · ${controller.name}", modifier = Modifier.testTag("pad-test-$id")) {
+                    engine.tools.inspect(controller)
+                }
                 var zone by remember(id) { mutableStateOf(engine.deadZone(id)) }
                 SettingRow("Zone morte · ${controller.name}", "Sticks PS5 et rétro · jusqu’à la déconnexion", "$zone %") {
                     zone = engine.cycleDeadZone(id)
                 }
             }
             MiniPanel("Entrées actives", "DualSense, Xbox et manettes Android standard : touches, HAT, axes et gâchettes analogiques", "ANDROID", Modifier.fillMaxWidth())
-            SectionTitle("Capacités prévues", "Chaque capacité restera NON TESTÉE jusqu’à validation appropriée")
+            SectionTitle("Fonctions des manettes", "Disponibilité selon le pilote Android · vérification physique en attente")
             CapabilityGrid()
         }
     }
@@ -1330,14 +1365,14 @@ private fun CapabilityGrid() {
     val responsive = LocalResponsiveLayout.current
     val capabilities =
         listOf(
-            "Mapping complet" to "Standard",
-            "Gâchettes analogiques" to "Prioritaire",
-            "Pavé tactile" to "Prévu",
+            "Boutons" to "Xbox et PlayStation",
+            "Gâchettes analogiques" to "Axes et boutons",
+            "Pavé tactile" to "Sony · 2 contacts",
             "Gyroscope" to "Prévu",
-            "Haptique" to "Avancé",
-            "Gâchettes adaptatives" to "Avancé",
-            "Remappage" to "Prévu",
-            "Multi-manette" to "Architecture prête",
+            "Vibrations" to "Si disponibles",
+            "Gâchettes adaptatives" to "Non prises en charge",
+            "Remappage" to "4 touches de façade",
+            "Multi-manette" to "Fusion PS5 · ports rétro",
         )
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         capabilities.chunked(if (responsive.compact) 2 else 4).forEach { row ->
@@ -1352,6 +1387,7 @@ private fun CapabilityGrid() {
 private fun DiagnosticsScreen(engine: RemotePlayEngine) {
     ScreenFrame("", stringResource(R.string.diagnostic_title), "Rapports de vos sessions, à envoyer depuis le téléphone.") {
         Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            MiniPanel("Dernière session PS5", remember(engine) { engine.calibrationReport() }, "P95", Modifier.fillMaxWidth())
             LiveLogPanel()
             TestResultsPanel(engine)
         }
@@ -1665,6 +1701,12 @@ private fun CloudScreen(cloudState: CloudSnapshot, cloud: CloudPlayController) {
     var focusedGame by remember { mutableStateOf<CloudGame?>(null) }
     var backgroundArt by remember { mutableStateOf("") }
     // Settle before changing the background, so sweeping across cards does not fetch every image.
+    LaunchedEffect(cloudState.signedIn) {
+        if (!cloudState.signedIn) {
+            focusedGame = null
+            backgroundArt = ""
+        }
+    }
     LaunchedEffect(focusedGame) {
         delay(350)
         focusedGame?.artUrl?.takeIf(String::isNotEmpty)?.let { backgroundArt = it }
@@ -1679,7 +1721,17 @@ private fun CloudScreen(cloudState: CloudSnapshot, cloud: CloudPlayController) {
                 if (cloudState.signedIn) {
                     CloudCatalogPanel(cloudState, cloud, columns = if (responsive.compact) 2 else 3) { focusedGame = it }
                 } else {
-                    PsnSignInPanel(cloud)
+                    if (cloudState.checkingAccount) {
+                        Text(cloudState.detail, color = SoftWhite, fontSize = 17.sp)
+                    } else {
+                        if (cloudState.savedAccount) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                FocusButton("Réessayer avec le compte enregistré", primary = true) { cloud.refreshCatalog() }
+                                FocusButton("Oublier ce compte") { cloud.signOut() }
+                            }
+                        }
+                        PsnSignInPanel(cloud)
+                    }
                 }
             }
         }
@@ -1695,6 +1747,51 @@ private fun PsnSignInPanel(cloud: CloudPlayController) {
     var relay by remember { mutableStateOf<PsnRelayLogin?>(null) }
     var relayStatus by remember { mutableStateOf("") }
     var manualToken by remember { mutableStateOf("") }
+    var manual by remember { mutableStateOf(false) }
+    var confirmRelay by remember { mutableStateOf(false) }
+    var remaining by remember { mutableStateOf(600) }
+    fun cancelSignIn() {
+        localServer?.close()
+        localServer = null
+        localUrl = null
+        relay = null
+        relayStatus = ""
+        localStatus = ""
+        manualToken = ""
+        manual = false
+        confirmRelay = false
+    }
+    BackHandler(localServer != null || relay != null || manual || confirmRelay) { cancelSignIn() }
+    val activity = LocalContext.current as? androidx.activity.ComponentActivity
+    DisposableEffect(activity) {
+        val window = activity?.window
+        val secure = android.view.WindowManager.LayoutParams.FLAG_SECURE
+        val previouslySecure = (window?.attributes?.flags ?: 0) and secure != 0
+        window?.addFlags(secure)
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_STOP) cancelSignIn()
+        }
+        activity?.lifecycle?.addObserver(observer)
+        onDispose {
+            activity?.lifecycle?.removeObserver(observer)
+            if (!previouslySecure) window?.clearFlags(secure)
+        }
+    }
+    LaunchedEffect(localUrl, relay) {
+        if (localUrl == null && relay == null) return@LaunchedEffect
+        val end = android.os.SystemClock.elapsedRealtime() + LocalTokenServer.DEFAULT_TIMEOUT_MILLIS
+        while (true) {
+            remaining = ((end - android.os.SystemClock.elapsedRealtime() + 999) / 1000).toInt().coerceIn(0, 600)
+            if (remaining == 0) break
+            delay(1000)
+        }
+        localServer?.close()
+        localServer = null
+        localUrl = null
+        relay = null
+        relayStatus = ""
+        localStatus = "Code expiré. Sélectionnez à nouveau la connexion."
+    }
     val localCancelFocus = remember { FocusRequester() }
     val cancelFocus = remember { FocusRequester() }
     val signInFocus = remember { FocusRequester() }
@@ -1705,8 +1802,8 @@ private fun PsnSignInPanel(cloud: CloudPlayController) {
         onDispose { server?.close() }
     }
     // Keep D-pad focus inside the panel when the sign-in buttons and a QR code swap places.
-    LaunchedEffect(localUrl, relay) {
-        if (!touched) return@LaunchedEffect
+    LaunchedEffect(localUrl, relay, manual, confirmRelay) {
+        if (!touched || manual || confirmRelay) return@LaunchedEffect
         runCatching {
             when {
                 localUrl != null -> localCancelFocus.requestFocus()
@@ -1725,12 +1822,12 @@ private fun PsnSignInPanel(cloud: CloudPlayController) {
         ) {
             Text("Connexion PlayStation Network", color = Signal, fontSize = 13.sp, fontWeight = FontWeight.Bold)
             Text(
-                "PlayStation Plus Premium requis. Téléphone sur le même Wi-Fi que la TV, aucun serveur tiers.",
+                "PlayStation Plus Premium requis. Téléphone et TV sur le même réseau privé.",
                 color = SoftWhite,
                 fontSize = 12.sp,
             )
             Text(
-                "Jeton chiffré sur la TV, jamais journalisé. Client non officiel : à vos risques.",
+                "Client non officiel. Le transfert local utilise HTTP en clair. Utilisez uniquement un réseau de confiance.",
                 color = Amber,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -1747,8 +1844,7 @@ private fun PsnSignInPanel(cloud: CloudPlayController) {
                 Text("1. Connectez-vous sur playstation.com", color = SoftWhite, fontSize = 14.sp)
                 Text("2. Ouvrez ${LocalTokenServer.SSO_COOKIE_URL.removePrefix("https://")}", color = SoftWhite, fontSize = 14.sp)
                 Text("3. Copiez la valeur npsso et collez-la dans la page", color = SoftWhite, fontSize = 14.sp)
-                Text(currentLocal.removePrefix("http://"), color = Muted, fontSize = 11.sp)
-                Text("En attente du téléphone (10 min au plus)…", color = Chalk, fontSize = 12.sp)
+                Text("Code à usage unique · expire dans ${remaining / 60} min ${remaining % 60} s", color = Chalk, fontSize = 12.sp)
                 FocusButton("Annuler", modifier = Modifier.focusRequester(localCancelFocus).testTag("psn-local-cancel")) {
                     localServer?.close()
                     localServer = null
@@ -1766,6 +1862,10 @@ private fun PsnSignInPanel(cloud: CloudPlayController) {
                 modifier = Modifier.focusRequester(signInFocus).testTag("psn-local-sign-in"),
             ) {
                 touched = true
+                manualToken = ""
+                manual = false
+                confirmRelay = false
+                relayStatus = ""
                 lateinit var server: LocalTokenServer
                 server =
                     LocalTokenServer(
@@ -1792,13 +1892,28 @@ private fun PsnSignInPanel(cloud: CloudPlayController) {
                     localStatus = ""
                 }
             }
-            FocusButton("Secours : via xbgamestream.com", modifier = Modifier.testTag("psn-relay-sign-in")) {
+            if (confirmRelay) Text(
+                "Le relais externe xbgamestream.com recevra votre jeton PSN. Retour pour annuler.",
+                color = Amber, fontSize = 13.sp,
+            )
+            FocusButton(if (confirmRelay) "Autoriser le relais externe" else "Autre méthode · relais externe",
+                modifier = Modifier.testTag("psn-relay-sign-in")) {
+                if (!confirmRelay) {
+                    confirmRelay = true
+                    manual = false
+                    manualToken = ""
+                    return@FocusButton
+                }
+                confirmRelay = false
                 touched = true
                 val login = PsnRelayLogin()
                 relay = login
                 relayStatus = "Préparation du code…"
                 scope.launch {
-                    if (!withContext(Dispatchers.IO) { login.register() }) {
+                    val registered = withContext(Dispatchers.IO) { login.register() }
+                    if (relay !== login) return@launch
+                    if (!registered) {
+                        relay = null
                         relayStatus = "Le serveur de connexion ne répond pas. Réessayez plus tard."
                         return@launch
                     }
@@ -1808,6 +1923,7 @@ private fun PsnSignInPanel(cloud: CloudPlayController) {
                         delay(3_000)
                         if (relay !== login) return@launch
                         val token = withContext(Dispatchers.IO) { login.poll() }
+                        if (relay !== login) return@launch
                         if (token != null) {
                             relay = null
                             relayStatus = ""
@@ -1815,7 +1931,10 @@ private fun PsnSignInPanel(cloud: CloudPlayController) {
                             return@launch
                         }
                     }
-                    relayStatus = "Code expiré. Recommencez."
+                    if (relay === login) {
+                        relay = null
+                        relayStatus = "Code expiré. Recommencez."
+                    }
                 }
             }
         }
@@ -1827,7 +1946,7 @@ private fun PsnSignInPanel(cloud: CloudPlayController) {
             }
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Code : ${current.code}", fontSize = 26.sp, fontWeight = FontWeight.Bold, letterSpacing = 4.sp)
-                Text(current.loginUrl.removePrefix("https://"), color = Muted, fontSize = 11.sp)
+                Text("Expiration dans ${remaining / 60} min ${remaining % 60} s", color = Muted, fontSize = 11.sp)
                 Text(relayStatus, color = SoftWhite, fontSize = 13.sp)
                 Text(
                     "Secours : xbgamestream.com (équipe Pylux) reçoit votre jeton PSN pour le transmettre à la TV.",
@@ -1844,12 +1963,19 @@ private fun PsnSignInPanel(cloud: CloudPlayController) {
     }
     if (currentLocal != null || current != null) return
     if (relayStatus.isNotEmpty()) Text(relayStatus, color = Amber, fontSize = 11.sp)
+    FocusButton(if (manual) "Fermer la saisie" else "Saisie manuelle", modifier = Modifier.testTag("psn-manual")) {
+        touched = true
+        manual = !manual
+        manualToken = ""
+        confirmRelay = false
+    }
+    if (!manual) return
     SectionTitle(
         "Saisie du jeton NPSSO (secours)",
         "Copiez la valeur npsso de ca.account.sony.com/api/v1/ssocookie et collez-la ici.",
     )
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.Bottom) {
-        LabeledInput("Jeton NPSSO", manualToken, { manualToken = it.take(512) }, Modifier.weight(1f), testTag = "npsso-input")
+        LabeledInput("Jeton NPSSO", manualToken, { manualToken = it.take(512) }, Modifier.weight(1f), testTag = "npsso-input", secret = true)
         FocusButton("Valider") {
             if (cloud.signIn(manualToken)) manualToken = ""
         }
@@ -1912,7 +2038,10 @@ private fun CloudCatalogPanel(cloudState: CloudSnapshot, cloud: CloudPlayControl
         FocusButton(if (cloudState.loading) "Chargement…" else "Actualiser", primary = true) { cloud.refreshCatalog() }
         FocusButton("Qualité : ${cloudState.resolution.label}") { cloud.cycleResolution() }
         if (cloudState.provisioning) FocusButton("Annuler") { cloud.cancelProvisioning() }
-        FocusButton("Se déconnecter") { cloud.signOut() }
+        if (!cloudState.loading) FocusButton("Se déconnecter") { cloud.signOut() }
+    }
+    if (cloudState.accountIssue != null) {
+        Text(cloudState.accountIssue.label, color = Amber, fontSize = 13.sp)
     }
     if (cloudState.warning.isNotEmpty()) {
         Text(cloudState.warning, color = Amber, fontSize = 11.sp)
@@ -2016,3 +2145,135 @@ private fun RemotePlayPhase.accent(): Color =
 
 private fun yesNo(value: Boolean): String = if (value) "ACTIVÉ" else "DÉSACTIVÉ"
 
+
+
+@Composable
+internal fun QuickMenu(engine: RemotePlayEngine, onResume: () -> Unit, onStop: () -> Unit) {
+    val first = remember { FocusRequester() }
+    var rumble by remember { mutableStateOf(engine.vibrations) }
+    var audio by remember { mutableStateOf(engine.metrics()?.audioTargetMs ?: -1) }
+    var report by remember { mutableStateOf(engine.testRecorder?.advice()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            report = engine.testRecorder?.advice()
+            audio = engine.metrics()?.audioTargetMs ?: -1
+            delay(1000)
+        }
+    }
+    Box(Modifier.fillMaxSize().background(Color(0x66000000)), contentAlignment = Alignment.CenterEnd) {
+        LazyColumn(
+            Modifier.widthIn(max = 490.dp).fillMaxHeight().background(Ink).testTag("quick-menu"),
+            contentPadding = PaddingValues(24.dp), verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            item {
+                Text("En jeu", fontSize = 30.sp, fontWeight = FontWeight.Black, color = SoftWhite)
+                Text("La partie continue sur le serveur.", color = Muted, fontSize = 13.sp)
+            }
+            item {
+                FocusButton("Reprendre", true, Modifier.focusRequester(first).testTag("quick-resume"), onResume)
+                LaunchedEffect(first) { first.requestFocus() }
+            }
+            item {
+                Text(report?.recommendation.orEmpty(), color = Signal, fontSize = 14.sp)
+                Text(report?.summary.orEmpty(), color = Muted, fontSize = 12.sp)
+            }
+            item { SettingRow("Statistiques", "Sur l’image", yesNo(engine.showStreamStats)) {
+                engine.showStreamStats = !engine.showStreamStats
+            } }
+            item { SettingRow("Vibrations", "Manette active", yesNo(rumble)) {
+                rumble = !rumble
+                engine.vibrations = rumble
+            } }
+            if (audio > 0) item {
+                SettingRow("Tampon audio", "Cette partie · brève coupure possible", "$audio ms") {
+                    val next = when (audio) { 25 -> 40; 40 -> 60; 60 -> 80; else -> 25 }
+                    if (engine.changeLiveAudio(next)) audio = next
+                }
+            }
+            item { FocusButton("Quitter la session", modifier = Modifier.testTag("quick-stop"), onClick = onStop) }
+        }
+    }
+}
+
+@Composable
+private fun PadInspector(engine: RemotePlayEngine, pad: ConnectedGameController) {
+    val tools = engine.tools
+    val reading = tools.reading
+    val id = pad.deviceId
+    var revision by remember(id) { mutableStateOf(0) }
+    var collecting by remember(id) { mutableStateOf(false) }
+    var message by remember(id) { mutableStateOf("Relâchez les sticks pour mesurer leur dérive.") }
+    val battery = remember(id) {
+        if (Build.VERSION.SDK_INT >= 31) runCatching {
+            android.view.InputDevice.getDevice(id)?.batteryState?.capacity?.takeIf { it in 0f..1f }?.let { "${(it * 100).toInt()} %" }
+        }.getOrNull() else null
+    }
+    LaunchedEffect(collecting) {
+        if (!collecting) return@LaunchedEffect
+        val window = com.gpsx.tv.remoteplay.DriftWindow()
+        tools.drift = window
+        try {
+            delay(3000)
+            val zone = window.suggestion()
+            if (zone != null) {
+                engine.calibratePad(id, zone)
+                revision++
+                message = "Zone morte appliquée · $zone %"
+            } else message = "Mesure insuffisante ou stick déplacé. Réglage conservé."
+        } finally {
+            tools.drift = null
+            collecting = false
+        }
+    }
+    ScreenFrame("", pad.name, "${pad.kind.label} · Batterie ${battery ?: "indisponible"} · Utilisez la télécommande pour régler") {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            val left = com.gpsx.tv.remoteplay.triggerValue(reading.left, reading.digitalLeft)
+            val right = com.gpsx.tv.remoteplay.triggerValue(reading.right, reading.digitalRight)
+            Text("Touches · " + com.gpsx.tv.remoteplay.buttonNames(reading.buttons or reading.hat), color = Signal, fontSize = 16.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(24.dp)) {
+                StickMeter("Gauche", reading.lx, reading.ly, left)
+                StickMeter("Droit", reading.rx, reading.ry, right)
+            }
+            val zone = remember(id, revision) { engine.deadZone(id) }
+            val mapping = remember(id, revision) { List(4) { engine.remap(id, 1 shl it) } }
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                SettingRow("Calibrer · $zone %", message, if (collecting) "Mesure…" else "3 secondes") {
+                    collecting = true
+                }
+                for (i in 0..3) {
+                    val name = if (pad.kind == com.gpsx.tv.remoteplay.GameControllerKind.XBOX) listOf("A","B","X","Y")[i]
+                        else listOf("Croix","Rond","Carré","Triangle")[i]
+                    SettingRow(name, "Échanger avec la touche suivante", com.gpsx.tv.remoteplay.buttonNames(mapping[i])) {
+                        engine.cycleFace(id, i)
+                        revision++
+                    }
+                }
+            }
+            FocusButton("Réinitialiser") {
+                collecting = false
+                engine.resetPad(id)
+                revision++
+                message = "Réglages d’origine restaurés."
+            }
+            FocusButton("Fermer") { tools.inspect(null) }
+        }
+    }
+}
+
+@Composable
+private fun StickMeter(label: String, x: Int, y: Int, trigger: Int) {
+    Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Canvas(Modifier.size(86.dp)) {
+            val radius = size.minDimension / 2
+            drawCircle(PanelRaised, radius)
+            drawLine(Muted, center.copy(x = 0f), center.copy(x = size.width))
+            drawLine(Muted, center.copy(y = 0f), center.copy(y = size.height))
+            drawCircle(Signal, radius * 0.13f, center + androidx.compose.ui.geometry.Offset(x / 32767f, y / 32767f) * (radius * 0.85f))
+        }
+        Column {
+            Text(label, color = SoftWhite, fontWeight = FontWeight.Bold)
+            Text("X ${x * 100 / 32767} % · Y ${y * 100 / 32767} %", color = Muted, fontSize = 12.sp)
+            Text("Gâchette ${trigger * 100 / 255} %", color = SoftWhite, fontSize = 13.sp)
+        }
+    }
+}

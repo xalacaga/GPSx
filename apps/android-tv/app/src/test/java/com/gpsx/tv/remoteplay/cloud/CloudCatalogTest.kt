@@ -105,4 +105,17 @@ class CloudCatalogTest {
         assertNull(normalizeNpsso("""{"error":"invalid_grant"}"""))
         assertNull(normalizeNpsso("https://example.com/?code=$token"))
     }
+
+    @Test fun loginRequiresAnActualCatalog() {
+        assertNull(parseCloudCatalog("""{"error":"unauthorized"}""", requireGames = true))
+        assertNull(parseCloudCatalog("""{"games":"bad"}""", requireGames = true))
+        assertTrue(parseCloudCatalog("""{"games":[]}""", requireGames = true)!!.games.isEmpty())
+        assertEquals(AccountIssue.EXPIRED, accountIssue("HTTP 401"))
+        assertTrue(requiresNewLogin("AUTHORIZATION_FAILED"))
+        assertFalse(requiresNewLogin("step10 lock http 401"))
+        assertEquals(AccountIssue.LIMITED, accountIssue("HTTP 429"))
+        assertEquals(AccountIssue.NETWORK, accountIssue("network timeout"))
+        assertEquals(AccountIssue.UNAVAILABLE, accountIssue(null))
+        assertFalse(accountIssue("private-marker").label.contains("private-marker"))
+    }
 }

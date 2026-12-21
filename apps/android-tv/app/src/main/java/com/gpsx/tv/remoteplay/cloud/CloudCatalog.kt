@@ -48,10 +48,11 @@ private const val MAX_FIELD_LENGTH = 512
 private val SERVICE_TYPES = setOf("psnow", "pscloud")
 
 /** Parses the native catalog payload; returns null for malformed or oversized input. */
-fun parseCloudCatalog(json: String): CloudCatalog? {
+fun parseCloudCatalog(json: String, requireGames: Boolean = false): CloudCatalog? {
     if (json.length > MAX_CATALOG_BYTES) return null
     val root = runCatching { JSONObject(json) }.getOrNull() ?: return null
     val rows = root.optJSONArray("games")
+    if (requireGames && rows == null) return null
     val count = rows?.length() ?: 0
     if (count > MAX_CATALOG_GAMES) return null
     val games = ArrayList<CloudGame>(count)
