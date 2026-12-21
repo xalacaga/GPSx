@@ -78,3 +78,9 @@ Modèles `loom` ou équivalents, débordement de chaque file avec press/release,
 création/destruction ×1000, churn de Surface, soak audio ≥60 minutes et
 P50/P95/P99 de toutes les profondeurs de file.
 
+## Adaptateurs Android TV
+
+- Le collecteur de session lit les compteurs toutes les secondes. La sonde TCP dispose d’un fil et d’un emplacement par session. Le résultat suivant remplace un résultat non consommé. La fermeture annule les deux tâches. Le moteur conserve sa file vidéo de 512 unités ou 24 Mio, avec refus à saturation.
+- Les vibrations ont un emplacement en attente sur le fil principal. La dernière amplitude gagne, impulsion de 100 ms maximum. Les changements de sortie audio sont regroupés sur 250 ms.
+- Pour chaque jeu SMB, 16 blocs de 512 Kio partagés, éviction du moins récemment utilisé, plus les lectures en cours. Une seule prélecture spéculative, ignorée si occupée. Les accès réseau sont sérialisés par fichier, hors verrou du cache. Une lecture incomplète échoue sans mise en cache.
+- Le fil du cœur copie la SRAM modifiée toutes les 45 s. Un seul écrivain, point de contrôle sauté si occupé. La fermeture attend cet écrivain puis réessaie. Le fichier temporaire est synchronisé et renommé après sauvegarde de la version précédente. Une copie de secours de taille correcte remplace une sauvegarde absente ou tronquée au chargement. Un échec final est signalé à l’écran. La taille ne détecte pas toute corruption.

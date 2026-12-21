@@ -71,4 +71,41 @@ class ControllerMappingTest {
         expected.forEach { (scan, mask) -> assertEquals("scan ${scan.toString(16)}", mask, sonyHidScanCodeToPs5Button(scan)) }
         assertNull(sonyHidScanCodeToPs5Button(0x13e))
     }
+
+    @Test fun xboxAndSonyStandardLayouts() {
+        val xbox = 0x045e
+        val keys = listOf(KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_BUTTON_B, KeyEvent.KEYCODE_BUTTON_X,
+            KeyEvent.KEYCODE_BUTTON_Y, KeyEvent.KEYCODE_BUTTON_SELECT, KeyEvent.KEYCODE_BUTTON_START,
+            KeyEvent.KEYCODE_BUTTON_MODE, KeyEvent.KEYCODE_BUTTON_L1, KeyEvent.KEYCODE_BUTTON_R1,
+            KeyEvent.KEYCODE_BUTTON_THUMBL, KeyEvent.KEYCODE_BUTTON_THUMBR)
+        keys.forEach { assertEquals(androidKeyToPs5Button(sony, it), androidKeyToPs5Button(xbox, it)) }
+        assertEquals(Ps5ButtonMask.TOUCHPAD, androidKeyToPs5Button(xbox, KeyEvent.KEYCODE_MEDIA_RECORD))
+        assertEquals(Ps5ButtonMask.TOUCHPAD, androidKeyToPs5Button(xbox, KeyEvent.KEYCODE_BUTTON_SELECT, true))
+        assertEquals(Ps5ButtonMask.CREATE, androidKeyToPs5Button(xbox, KeyEvent.KEYCODE_MEDIA_RECORD, true))
+        assertEquals(Ps5ButtonMask.CREATE, androidKeyToPs5Button(sony, KeyEvent.KEYCODE_BUTTON_SELECT, true))
+        assertEquals(true, useRotationAxes(false, false, true))
+        assertEquals(false, useRotationAxes(true, false, true))
+        assertEquals(false, useRotationAxes(false, true, true))
+        assertEquals(255, triggerValue(0, true))
+        assertEquals(71, triggerValue(71, true))
+        assertEquals(0, triggerValue(0, false))
+    }
+
+    @Test fun dualSenseContactsStayBoundedAndIndependent() {
+        val surface = PadContacts()
+        surface.add(10, 3, -1f, 2f)
+        surface.add(12, 4, 0f, 0f)
+        surface.add(10, 5, 1f, 0f)
+        surface.add(10, 6, 0f, 0f)
+        surface.clear(12)
+        val state = com.metallic.chiaki.lib.ControllerState()
+        surface.applyTo(state)
+        assertEquals(listOf(3, 5), state.touches.map { it.id.toInt() })
+        assertEquals(1079, state.touches[0].y.toInt())
+        assertEquals(1919, state.touches[1].x.toInt())
+        surface.clear(10)
+        val released = com.metallic.chiaki.lib.ControllerState()
+        surface.applyTo(released)
+        assertEquals(listOf(-1, -1), released.touches.map { it.id.toInt() })
+    }
 }

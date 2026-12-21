@@ -13,7 +13,15 @@ import com.gpsx.tv.retro.RetroSession
 import com.gpsx.tv.ui.GpsxApp
 import com.gpsx.tv.ui.GpsxTheme
 
-class MainActivity : ComponentActivity() {
+class MainActivity : ComponentActivity(), android.hardware.input.InputManager.InputDeviceListener {
+    override fun onInputDeviceAdded(deviceId: Int) = Unit
+    override fun onInputDeviceChanged(deviceId: Int) = Unit
+    override fun onInputDeviceRemoved(deviceId: Int) {
+        remotePlayEngine.padRemoved(deviceId)
+        controllerMapper.disconnect(deviceId)
+        retroSession.padMapper.disconnect(deviceId)
+    }
+
     private lateinit var remotePlayEngine: RemotePlayEngine
     private lateinit var controllerMapper: ControllerMapper
     private lateinit var retroSession: RetroSession
@@ -22,8 +30,16 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         remotePlayEngine = RemotePlayEngine(applicationContext)
-        controllerMapper = ControllerMapper(remotePlayEngine::submitControllerState, onQuitChord = remotePlayEngine::stop)
+        controllerMapper = ControllerMapper(
+            remotePlayEngine::submitControllerState,
+            onQuitChord = remotePlayEngine::stop,
+            deadZone = remotePlayEngine::deadZone,
+            onSubmitted = remotePlayEngine::recordSubmission,
+            viewAsTouch = { remotePlayEngine.xboxViewAsTouch },
+        )
         retroSession = RetroSession(applicationContext)
+        retroSession.padMapper.deadZone = remotePlayEngine::deadZone
+        getSystemService(android.hardware.input.InputManager::class.java).registerInputDeviceListener(this, null)
         setContent {
             GpsxTheme {
                 GpsxApp(remotePlayEngine, retroSession)
@@ -61,10 +77,13 @@ class MainActivity : ComponentActivity() {
         return super.dispatchKeyEvent(event)
     }
 
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean =
+        if (streamingWithFreshPads() && controllerMapper.touchpad(event)) true else super.dispatchTouchEvent(event)
+
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean =
         when {
             retroSession.isPlaying && retroSession.padMapper.motion(event) -> true
-            streamingWithFreshPads() && controllerMapper.motion(event) -> true
+            streamingWithFreshPads() && (controllerMapper.touchpad(event) || controllerMapper.motion(event)) -> true
             else -> super.dispatchGenericMotionEvent(event)
         }
 
@@ -79,6 +98,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        getSystemService(android.hardware.input.InputManager::class.java).unregisterInputDeviceListener(this)
         if (::retroSession.isInitialized) retroSession.close()
         if (::remotePlayEngine.isInitialized) remotePlayEngine.close()
         super.onDestroy()

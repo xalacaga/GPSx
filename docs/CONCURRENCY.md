@@ -85,3 +85,10 @@ Surface loss (backgrounding): the feeder pauses. Use `setOutputSurface` if a new
 - An engine create/destroy stress test ×1000, and Surface churn during decode (Android).
 - A ≥60-minute audio drift soak that records ring depth.
 - Queue-depth P50/P95/P99 exported for every queue.
+
+## Android TV adapters
+
+- The session sampler reads counters once per second. The TCP probe has a dedicated worker and one result slot per session. A newer result replaces an unread one. Close cancels both schedules. The engine retains the existing video queue of 512 units or 24 MiB, rejecting new data on saturation.
+- Rumble has one pending slot on the main thread. Latest amplitude wins with pulses capped at 100 ms. Audio route changes coalesce over 250 ms.
+- Each SMB game shares 16 blocks of 512 KiB with least-recently-used eviction, plus in-flight reads. One speculative read, skipped when busy. Network access is serialized per file outside the cache monitor. Incomplete reads fail without caching.
+- The core thread copies changed SRAM every 45 seconds. One writer, skip a checkpoint when busy. Close joins the writer and retries. The temporary file is flushed, synced and renamed after backing up the previous version. A size-matched backup is loaded for missing or truncated saves. Final failure produces a toast. Size checks cannot detect all corruption.

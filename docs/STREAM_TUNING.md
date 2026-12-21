@@ -20,7 +20,7 @@ Status: implemented 2026-10-31; emulator-measured, GP520 NOT_TESTED.
 | Wi-Fi | `WIFI_MODE_FULL_LOW_LATENCY` lock (API 29+, high-perf before) held only while a session exists | Wi-Fi power save adds tens of ms of jitter |
 | Display | `preferMinimalPostProcessing` (API 30) and screen kept on while streaming | Asks the display for its game mode |
 | Frame rate | `Surface.setFrameRate(60, FIXED_SOURCE)` (API 30) | Keeps the panel at 60 Hz without judder conversion |
-| Codec | AUTO picks HEVC 1080p60 when a hardware HEVC decoder supports it, else H.264; the emulator stays on H.264 | Better picture at the same 15 Mbit/s |
+| Codec | Cold Auto prefers hardware HEVC at 1080p60, H.264 on the emulator | See fallback rules below |
 | Metrics | Real FPS, bitrate, RTT, loss, lost frames and audio state shown during the stream | Diagnose Wi-Fi problems on screen |
 | Audio | AAudio, then OpenSL ES when AAudio opens but never pulls audio for 1.5 s (or OpenSL ES forced in Settings); shared Oboe stream (low latency, then default), Game usage, reopened after a route change such as a Bluetooth speaker (re)connecting; underflow/overflow/reopen counters in reports | The original engine never reopened a disconnected stream and requested exclusive mode, which Bluetooth A2DP lacks |
 
@@ -51,3 +51,21 @@ Status: implemented 2026-10-31; emulator-measured, GP520 NOT_TESTED.
 - FACT: emulator RTT (26–155 ms) reflects the emulator NAT, not Wi-Fi.
 - UNKNOWN: GP520 latency, decoder low-latency support, Game mode switching and
   thermals until the physical gate opens.
+
+## Console controls and diagnostic limits
+
+FACT — PS5 settings persist. Auto starts at 15 Mbit/s without history. For 24 hours it can use the last 30 to 120 observations after the first five seconds, grouped by transport (Wi-Fi or Ethernet). No network name is retained. Different Wi-Fi networks can therefore share advice. Network pressure selects 720p60 at 10 Mbit/s. Video pressure selects H.264 with automatic codec selection. Manual quality overrides the advice. H.265 requires advertised hardware support. Cloud retains its own profile and 40 ms buffer.
+
+HYPOTHESIS — The diagnostic prioritizes network pressure if at least 20% of observations show loss ≥ 1% or RTT ≥ 50 ms, or if RTT changes ≥ 15 ms meet that threshold. It suspects video pressure when decode time reaches 16.67 ms or the queue reaches four units in at least 20% of observations, or when frames repeatedly arrive late. RTT changes do not measure packet arrival jitter. Thresholds need calibration. The independent TCP probe starts after two seconds and waits ten seconds between attempts. Timeouts remain missing. Decode latency is smoothed. Local input age ends when native submission returns.
+
+FACT — A console session with automatic codec selection and no presented frame can reconnect once in H.264 after ten consecutive HEVC observations with a valid Surface and queued data. Reconnection interrupts playback. Bitrate does not switch midstream. The 20, 25 and 30 Mbit/s requests and 25 ms buffer are experimental. Audio targets are 25, 40, 60 or 80 ms. Depth measured before consumption excludes Bluetooth latency. Older engines without these counters show missing values. Rebuild Pylux with the current patch before distribution.
+
+## Controllers
+
+FACT — Xbox A/B/X/Y map to Cross/Circle/Square/Triangle. View and Menu map to Create and Options. Share clicks the touchpad when Android delivers MEDIA_RECORD. The Xbox setting swaps View and Share. Sony touchpads accept two contacts when Android exposes a touchpad source with axis ranges. Stick dead zones from 0 to 25% apply to streaming and retro until disconnect. Basic rumble defaults off and targets the last active controller. Remote Play merges pads for one player. Retro assigns separate ports.
+
+UNKNOWN — System-reserved buttons, touch, rumble and driver variations need USB and Bluetooth checks on both families. Adaptive triggers, gyroscope and high-fidelity haptics are unimplemented. This run did not validate physical GP520 behavior.
+
+## Offline evidence on 2026-12-21
+
+FACT — Google TV API 36 x86_64 emulator replay of 30 batches of 1,000 inputs after five warm-up batches changed median time from 3,131 to 2,294 ns per event and P95 from 8,657 to 8,748 ns. JNI calls fell from six to two. P95 shows no improvement. JVM search on 50,000 synthetic titles with the same “mega” query and warm-up changed median time from 38.5 to 6.3 ms and P95 from 57.2 to 11.1 ms. Index construction rose from 55 to 200 ms and moved off the main thread. One comparative run. These figures do not predict gameplay latency or GP520 performance.

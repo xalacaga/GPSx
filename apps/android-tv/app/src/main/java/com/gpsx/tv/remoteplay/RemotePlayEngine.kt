@@ -40,6 +40,8 @@ import com.gpsx.tv.diagnostics.LogDigestEntry
 import com.gpsx.tv.diagnostics.StreamTestRecorder
 import com.gpsx.tv.diagnostics.digestSessionLog
 import java.io.File
+import com.gpsx.tv.diagnostics.StreamHealth
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
@@ -133,6 +135,60 @@ class RemotePlayEngine(context: Context? = null) : AutoCloseable {
 
     /** Per-session test reports, uploaded on request from the Diagnostics screen. */
     val testRecorder: StreamTestRecorder? = applicationContext?.let(::StreamTestRecorder)
+    // Android device IDs are valid for one connection. Keep no hardware identifier on disk.
+    private val rumble = PadRumble(main)
+    @Volatile private var motorsEnabled = settings?.getBoolean("pad_rumble", false) ?: false
+    var vibrations: Boolean
+        get() = motorsEnabled
+        set(value) {
+            motorsEnabled = value
+            settings?.edit()?.putBoolean("pad_rumble", value)?.apply()
+            if (!value) rumble.clear()
+        }
+
+    var xboxViewAsTouch: Boolean = settings?.getBoolean("xbox_view_touch", false) ?: false
+        set(value) {
+            field = value
+            settings?.edit()?.putBoolean("xbox_view_touch", value)?.apply()
+        }
+
+    fun padRemoved(id: Int) {
+        zones.remove(id)
+        rumble.clear(id)
+    }
+
+    private val zones = mutableMapOf<Int, Int>()
+    fun deadZone(id: Int) = zones[id] ?: 0
+    fun keepConnectedPads(ids: Set<Int>) { zones.keys.retainAll(ids) }
+    fun cycleDeadZone(id: Int): Int = ((deadZone(id) + 5) % 30).let { value ->
+        zones[id] = value
+        value
+    }
+
+    @Volatile var inputAgeMs: Long? = null
+        private set
+
+    fun recordSubmission(deviceId: Int, eventTimeMs: Long) {
+        if (motorsEnabled) rumble.select(deviceId)
+        inputAgeMs = (android.os.SystemClock.uptimeMillis() - eventTimeMs).coerceAtLeast(0)
+    }
+
+    var audioTargetMs: Int
+        get() = settings?.getInt("ps5_audio_target", 40)?.takeIf { it in listOf(25, 40, 60, 80) } ?: 40
+        set(value) { settings?.edit()?.putInt("ps5_audio_target", value)?.apply() }
+
+    var qualityPreference: StreamQuality
+        get() = StreamQuality.entries.find { it.name == settings?.getString("ps5_quality", null) } ?: StreamQuality.AUTO
+        set(value) { settings?.edit()?.putString("ps5_quality", value.name)?.apply() }
+
+    var codecPreference: CodecPreference
+        get() = CodecPreference.entries.find { it.name == settings?.getString("ps5_codec", null) } ?: CodecPreference.AUTO
+        set(value) { settings?.edit()?.putString("ps5_codec", value.name)?.apply() }
+
+    private val probeWorker = Executors.newSingleThreadScheduledExecutor { task ->
+        Thread(task, "gpsx-console-probe").apply { isDaemon = true }
+    }
+    private var probing: ScheduledFuture<*>? = null
     private val sampler = Executors.newSingleThreadScheduledExecutor { runnable ->
         Thread(runnable, "gpsx-test-sampler").apply { isDaemon = true }
     }
@@ -272,6 +328,13 @@ class RemotePlayEngine(context: Context? = null) : AutoCloseable {
         }
     }
 
+    private fun previousHealth(): StreamHealth {
+        val transport = testRecorder?.networkInfo()?.transport ?: return StreamHealth.UNKNOWN
+        val age = System.currentTimeMillis() - (settings?.getLong("advice_time_$transport", 0) ?: 0)
+        if (age !in 0L..86_400_000L) return StreamHealth.UNKNOWN
+        return StreamHealth.entries.find { it.name == settings?.getString("advice_$transport", null) } ?: StreamHealth.UNKNOWN
+    }
+
     fun start(quality: StreamQuality) {
         if (closed.get()) return
         val console = synchronized(lock) { registeredConsole }
@@ -282,7 +345,9 @@ class RemotePlayEngine(context: Context? = null) : AutoCloseable {
         updateSnapshot { copy(cloudTitle = null) }
         publish(RemotePlayPhase.CONNECTING, "Connexion à ${console.name}…")
         worker.execute {
+            if (snapshot().phase != RemotePlayPhase.CONNECTING) return@execute
             if (!isSessionPortOpen(console.host, QUICK_PROBE_MILLIS) && !wakeAndWait(console)) return@execute
+            if (closed.get() || snapshot().phase == RemotePlayPhase.STOPPING) return@execute
             publish(RemotePlayPhase.CONNECTING, "Connexion à ${console.name}…")
         }
         launchSession(
@@ -292,7 +357,7 @@ class RemotePlayEngine(context: Context? = null) : AutoCloseable {
                 registKey = console.registKey,
                 morning = console.morning,
                 videoProfile =
-                    videoProfileFor(quality, hevc = autoHevc),
+                    videoProfileFor(quality, autoHevc, codecPreference, previousHealth()),
             ),
             "Stream PS5 actif.",
         )
@@ -330,6 +395,7 @@ class RemotePlayEngine(context: Context? = null) : AutoCloseable {
         publish(RemotePlayPhase.WAKING, "Réveil de ${console.name}…")
         val deadline = System.nanoTime() + WAKE_TIMEOUT_MILLIS * 1_000_000L
         while (!closed.get() && System.nanoTime() < deadline) {
+            if (snapshot().phase == RemotePlayPhase.STOPPING) return false
             if (isSessionPortOpen(console.host, PROBE_MILLIS)) return true
             Thread.sleep(PROBE_INTERVAL_MILLIS)
         }
@@ -347,14 +413,16 @@ class RemotePlayEngine(context: Context? = null) : AutoCloseable {
 
     private fun launchSession(connectInfo: ConnectInfo, streamingDetail: String) {
         worker.execute {
-            if (snapshot().phase != RemotePlayPhase.CONNECTING) return@execute
+            if (closed.get() || snapshot().phase != RemotePlayPhase.CONNECTING) return@execute
             try {
                 stopSession()
                 runCatching { streamWifiLock?.acquire() }
                 runCatching { applyAudioApiPreference() }
+                runCatching { com.metallic.chiaki.lib.setAudioTargetMs(if (connectInfo.serviceType == null) audioTargetMs else 40) }
                 runCatching { setDecoderLowLatencyHints(decoderLowLatency) }
                 val newSession = Session(connectInfo, sessionLogFile?.absolutePath)
-                newSession.eventCallback = { event ->
+                newSession.eventCallback = callback@{ event ->
+                    if (closed.get() || synchronized(lock) { session !== newSession }) return@callback
                     when (event) {
                         ConnectedEvent -> {
                             publish(RemotePlayPhase.STREAMING, streamingDetail)
@@ -368,20 +436,27 @@ class RemotePlayEngine(context: Context? = null) : AutoCloseable {
                             // Join and free off the native callback thread; also releases the Wi-Fi lock.
                             if (!closed.get()) worker.execute { if (synchronized(lock) { session } === newSession) stopSession() }
                         }
-                        else -> Unit
+                        is com.metallic.chiaki.lib.RumbleEvent ->
+                            if (motorsEnabled) rumble.offer(maxOf(event.left.toInt(), event.right.toInt()))
                     }
                 }
                 // The decoder is created with the Surface. The stream header (SPS/PPS) arrives only once,
                 // at the start of the stream, so a decoder created later never shows a picture
                 // (HYPOTHESIS for the black cloud screen). Wait briefly for the session screen's Surface.
                 val surfaceDeadline = System.nanoTime() + SURFACE_WAIT_NANOS
-                while (synchronized(lock) { surface } == null && System.nanoTime() < surfaceDeadline && !closed.get()) {
+                while (synchronized(lock) { surface } == null && System.nanoTime() < surfaceDeadline &&
+                    !closed.get() && snapshot().phase == RemotePlayPhase.CONNECTING
+                ) {
                     Thread.sleep(SURFACE_POLL_MILLIS)
                 }
                 synchronized(lock) {
                     session = newSession
-                    surface
-                }?.let(newSession::setSurface)
+                    surface?.let(newSession::setSurface)
+                }
+                if (closed.get() || snapshot().phase != RemotePlayPhase.CONNECTING) {
+                    stopSession()
+                    return@execute
+                }
                 val result = newSession.start()
                 if (!result.isSuccess) {
                     stopSession()
@@ -404,24 +479,23 @@ class RemotePlayEngine(context: Context? = null) : AutoCloseable {
     }
 
     fun submitLoginPin(pin: String) {
-        synchronized(lock) { session }?.setLoginPin(pin.filter(Char::isDigit))
+        synchronized(lock) { session?.setLoginPin(pin.filter(Char::isDigit)) }
     }
 
     fun setSurface(value: Surface?) {
-        val active = synchronized(lock) {
+        synchronized(lock) {
             // A resize (window to full screen) reports the same Surface again. Re-attaching it makes the
             // native decoder call setOutputSurface on its own output, which some TV decoders may answer
             // with a black picture (HYPOTHESIS for the GP520 PS4 cloud black screen), so only real changes pass.
             if (value === surface) return
             surface = value
-            session
+            session?.setSurface(value)
         }
-        active?.setSurface(value)
     }
 
     fun submitControllerState(state: ControllerState) {
         if (snapshot().phase == RemotePlayPhase.STREAMING) {
-            synchronized(lock) { session }?.setControllerState(state.detachedCopy())
+            synchronized(lock) { session?.setControllerState(state.detachedCopy()) }
         }
     }
 
@@ -434,6 +508,7 @@ class RemotePlayEngine(context: Context? = null) : AutoCloseable {
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
+        main.removeCallbacks(reopenAudio)
         audioManager?.unregisterAudioDeviceCallback(audioRouteCallback)
         worker.execute {
             registration?.stop()
@@ -448,6 +523,7 @@ class RemotePlayEngine(context: Context? = null) : AutoCloseable {
         }
         worker.shutdown()
         sampler.shutdown()
+        probeWorker.shutdown()
     }
 
     private fun handleRegistrationEvent(host: String, event: RegistEvent) {
@@ -485,7 +561,13 @@ class RemotePlayEngine(context: Context? = null) : AutoCloseable {
 
     private fun onAudioRouteChanged(devices: Array<AudioDeviceInfo>) {
         if (closed.get() || devices.none { it.isSink }) return
-        val manager = audioManager ?: return
+        main.removeCallbacks(reopenAudio)
+        main.postDelayed(reopenAudio, 250L)
+    }
+
+    private val reopenAudio = Runnable {
+        if (closed.get()) return@Runnable
+        val manager = audioManager ?: return@Runnable
         runCatching { setPreferredAudioDevice(preferredAudioOutput(manager)) }
         runCatching { applyAudioApiPreference() }
         worker.execute {
@@ -518,6 +600,7 @@ class RemotePlayEngine(context: Context? = null) : AutoCloseable {
             current
         }
         if (owned != null) {
+            main.post { rumble.clear() }
             runCatching { owned.stop() }
             runCatching { owned.close() }
         }
@@ -534,16 +617,39 @@ class RemotePlayEngine(context: Context? = null) : AutoCloseable {
     }
 
     private fun beginTestRecording(connectInfo: ConnectInfo) {
+        inputAgeMs = null
         val recorder = testRecorder ?: return
         endReason = "Arrêt demandé par l’utilisateur."
         recorder.begin(if (connectInfo.serviceType != null) "cloud" else "console", connectInfo.videoProfile, autoHevc)
         val probeHost = connectInfo.host.takeIf { connectInfo.serviceType == null }
         synchronized(lock) {
             sampling?.cancel(false)
+            probing?.cancel(false)
+            val latest = AtomicReference<Double?>(null)
+            probing = probeHost?.let { host ->
+                probeWorker.scheduleWithFixedDelay({ latest.set(probeConnectMillis(host)) }, 2, 10, TimeUnit.SECONDS)
+            }
+            val owner = session
+            val watchdog = if (probeHost != null && connectInfo.videoProfile.codec == Codec.H265 && codecPreference == CodecPreference.AUTO) {
+                com.gpsx.tv.diagnostics.DecoderWatchdog()
+            } else null
             sampling =
                 sampler.scheduleWithFixedDelay(
                     {
-                        metrics()?.let { recorder.sample(it, audioRouteLabel(it.audioDeviceId), probeHost?.let(::probeConnectMillis)) }
+                        metrics()?.let {
+                            val route = audioRouteLabel(it.audioDeviceId)
+                            synchronized(lock) {
+                                if (owner != null && session === owner) {
+                                    recorder.sample(it, route, latest.getAndSet(null))
+                                    if (!closed.get() && watchdog?.check(
+                                            surface?.isValid == true, it.videoSamplesQueued, it.videoFramesRendered, it.videoDecodedCodec,
+                                        ) == true
+                                    ) {
+                                        worker.execute { retryAvc(owner, connectInfo) }
+                                    }
+                                }
+                            }
+                        }
                     },
                     1,
                     1,
@@ -552,10 +658,33 @@ class RemotePlayEngine(context: Context? = null) : AutoCloseable {
         }
     }
 
+    private fun retryAvc(owner: Session, info: ConnectInfo) {
+        synchronized(lock) {
+            if (closed.get() || session !== owner || !isStreaming() || surface?.isValid != true) return
+            if (metrics()?.videoFramesRendered != 0L) return
+            endReason = "Aucune image HEVC, nouvelle tentative H.264."
+            publish(RemotePlayPhase.CONNECTING, endReason)
+        }
+        stopSession()
+        if (!closed.get() && snapshot().phase == RemotePlayPhase.CONNECTING) {
+            launchSession(info.copy(videoProfile = info.videoProfile.copy(codec = Codec.H264)), "Stream PS5 actif (repli H.264).")
+        }
+    }
+
     private fun finishTestRecording(logDigest: List<LogDigestEntry> = emptyList()) {
         synchronized(lock) {
             sampling?.cancel(false)
             sampling = null
+            probing?.cancel(false)
+            probing = null
+        }
+        runCatching {
+            testRecorder?.consoleAdvice()?.let { (transport, hint) ->
+                if (transport == "wifi" || transport == "ethernet") {
+                    settings?.edit()?.putString("advice_$transport", hint.name)
+                        ?.putLong("advice_time_$transport", System.currentTimeMillis())?.apply()
+                }
+            }
         }
         testRecorder?.finish(endReason, logDigest)
     }
@@ -635,15 +764,35 @@ internal fun wakeupCredential(registKey: ByteArray): Long? {
     return text.toULongOrNull(16)?.toLong()
 }
 
-/** AUTO uses HEVC when [hevc] reports a hardware decoder; explicit choices stay on H.264. */
-internal fun videoProfileFor(quality: StreamQuality, hevc: Boolean): ConnectVideoProfile =
-    when (quality) {
-        StreamQuality.HD_720 -> ConnectVideoProfile(1280, 720, 60, 10_000, Codec.H264)
-        StreamQuality.AUTO -> ConnectVideoProfile(1920, 1080, 60, 15_000, if (hevc) Codec.H265 else Codec.H264)
-        StreamQuality.FULL_HD_1080 -> ConnectVideoProfile(1920, 1080, 60, 15_000, Codec.H264)
-    }
+enum class CodecPreference(val label: String) {
+    AUTO("Auto"), AVC("H.264"), HEVC("H.265 matériel"),
+}
 
-/** Personal outputs (headphones, Bluetooth speakers) that should take over from the TV's own output. */
+internal fun videoProfileFor(
+    quality: StreamQuality,
+    hevc: Boolean,
+    preference: CodecPreference = CodecPreference.AUTO,
+    history: StreamHealth = StreamHealth.UNKNOWN,
+): ConnectVideoProfile {
+    val profile = if (quality == StreamQuality.AUTO && history == StreamHealth.NETWORK) StreamQuality.HD_720 else quality
+    val bitrate = when (profile) {
+        StreamQuality.HD_720 -> 10_000
+        StreamQuality.ECO -> 6_000
+        StreamQuality.BALANCED -> 12_000
+        StreamQuality.HIGH -> 20_000
+        StreamQuality.ULTRA -> 25_000
+        StreamQuality.MAXIMUM -> 30_000
+        else -> 15_000
+    }
+    val hd = profile == StreamQuality.HD_720 || profile == StreamQuality.ECO
+    val useHevc = hevc && when (preference) {
+        CodecPreference.AUTO -> profile == StreamQuality.AUTO && history != StreamHealth.VIDEO
+        CodecPreference.AVC -> false
+        CodecPreference.HEVC -> true
+    }
+    return ConnectVideoProfile(if (hd) 1280 else 1920, if (hd) 720 else 1080, 60, bitrate, if (useHevc) Codec.H265 else Codec.H264)
+}
+
 private val PERSONAL_AUDIO_OUTPUTS =
     listOf(
         AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,

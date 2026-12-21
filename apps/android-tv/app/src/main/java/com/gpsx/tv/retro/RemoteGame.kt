@@ -29,6 +29,7 @@ internal class RemoteGame(context: Context) : AutoCloseable {
     private val handler = Handler(thread.looper)
     private val prefetch = Executors.newSingleThreadExecutor { runnable -> Thread(runnable, "gpsx-retro-prefetch").apply { isDaemon = true } }
     private val descriptors = linkedMapOf<String, ParcelFileDescriptor>()
+    private val cache = DiscCache(16) // 8 MiB shared by all tracks
     private val files = mutableListOf<ReadAheadFile>()
 
     /** Names the core sees under [ROOT], and their descriptors, in the same order. */
@@ -40,7 +41,7 @@ internal class RemoteGame(context: Context) : AutoCloseable {
             source.close()
             return
         }
-        val file = ReadAheadFile(source, prefetch)
+        val file = ReadAheadFile(source, prefetch, cache = cache)
         files += file
         descriptors[name] = storage.openProxyFileDescriptor(ParcelFileDescriptor.MODE_READ_ONLY, callback(file), handler)
     }

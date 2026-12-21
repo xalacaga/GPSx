@@ -62,7 +62,11 @@ class StreamTestRecorder(context: Context) {
             startedAt = System.currentTimeMillis()
             startedElapsed = SystemClock.elapsedRealtime()
             samples.clear()
+            liveHint = StreamHealth.UNKNOWN
         }
+
+    @Volatile internal var liveHint = StreamHealth.UNKNOWN
+        private set
 
     fun sample(metrics: StreamMetrics, audioRoute: String, probeRttMs: Double?) =
         synchronized(lock) {
@@ -80,10 +84,20 @@ class StreamTestRecorder(context: Context) {
                     metrics.videoFramesDroppedLate,
                     metrics.videoDecodedCodec,
                     probeRttMs,
+                    metrics.videoQueueDepth, metrics.videoQueueBytes, metrics.audioDepthMs, metrics.audioTargetMs,
                 )
+            liveHint = health(samples.takeLast(10).filter { it.tSeconds >= 5 })
         }
 
-    /** Writes the report when at least [MIN_SAMPLES] seconds were recorded. */
+    /** Only use settled console sessions that ended on the same transport type. */
+    internal fun consoleAdvice(): Pair<String, StreamHealth>? = synchronized(lock) {
+        val context = active ?: return null
+        if (context.sessionKind != "console") return null
+        val window = samples.takeLast(120).filter { it.tSeconds >= 5 }
+        if (window.size < 30 || context.network.transport != networkInfo().transport) return null
+        context.network.transport to health(window)
+    }
+
     fun finish(endReason: String, logDigest: List<LogDigestEntry> = emptyList()) {
         val (context, recorded, start) =
             synchronized(lock) {
@@ -131,7 +145,7 @@ class StreamTestRecorder(context: Context) {
     }
 
     @Suppress("DEPRECATION")
-    private fun networkInfo(): NetworkInfo {
+    internal fun networkInfo(): NetworkInfo {
         val connectivity = appContext.getSystemService(ConnectivityManager::class.java)
         val capabilities = runCatching { connectivity?.getNetworkCapabilities(connectivity.activeNetwork) }.getOrNull()
         val transport =

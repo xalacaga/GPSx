@@ -27,16 +27,24 @@ internal class GpsxInputBridge {
         eventTimeNs: Long,
     ): ControllerState? {
         val packed = nativeUpdate(deviceId.toLong(), buttons, l2, r2, leftX, leftY, rightX, rightY, eventTimeNs)
-        if (packed < 0 || nativeOverflowCount() != 0L) return null
+        return unpack(packed)
+    }
+
+    @Synchronized
+    fun remove(deviceId: Int, timeNs: Long): ControllerState? = unpack(nativeRemove(deviceId.toLong(), timeNs))
+
+    private fun unpack(packed: Long): ControllerState? {
+        if (packed < 0) return null
+        val sticks = nativeSticks()
         val normalizedButtons = packed.toInt()
         return ControllerState(
             buttons = normalizedButtons.toChiakiButtons(),
             l2State = ((packed ushr 32) and 0xff).toUByte(),
             r2State = ((packed ushr 40) and 0xff).toUByte(),
-            leftX = nativeAxis(0).toShort(),
-            leftY = nativeAxis(1).toShort(),
-            rightX = nativeAxis(2).toShort(),
-            rightY = nativeAxis(3).toShort(),
+            leftX = sticks.toShort(),
+            leftY = (sticks ushr 16).toShort(),
+            rightX = (sticks ushr 32).toShort(),
+            rightY = (sticks ushr 48).toShort(),
         )
     }
 
@@ -52,8 +60,8 @@ internal class GpsxInputBridge {
         eventTimeNs: Long,
     ): Long
 
-    private external fun nativeAxis(axis: Int): Int
-    private external fun nativeOverflowCount(): Long
+    private external fun nativeRemove(deviceId: Long, timeNs: Long): Long
+    private external fun nativeSticks(): Long
     private external fun nativeReset()
 
     private fun Int.toChiakiButtons(): UInt {

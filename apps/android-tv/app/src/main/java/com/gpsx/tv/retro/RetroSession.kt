@@ -192,7 +192,11 @@ class RetroSession(context: Context) : AutoCloseable {
 
     private fun closeHandle() {
         val closing = synchronized(lock) { handle.also { handle = 0L } }
-        if (closing != 0L) RetroNative.nativeClose(closing)
+        if (closing != 0L && !RetroNative.nativeClose(closing)) {
+            main.post {
+                android.widget.Toast.makeText(appContext, "Échec de la sauvegarde du jeu.", android.widget.Toast.LENGTH_LONG).show()
+            }
+        }
         remote?.close()
         remote = null
     }

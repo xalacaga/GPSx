@@ -85,7 +85,33 @@ pub extern "system" fn Java_com_gpsx_tv_remoteplay_GpsxInputBridge_nativeUpdate(
     else {
         return -1;
     };
-    if adapter.edges.push_batch(&update.transitions).is_err() {
+    accept_update(&mut adapter, update)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_gpsx_tv_remoteplay_GpsxInputBridge_nativeRemove(
+    _env: *mut c_void,
+    _class: *mut c_void,
+    device_id: i64,
+    event_time_ns: i64,
+) -> i64 {
+    let Ok(mut adapter) = bridge().lock() else {
+        return -1;
+    };
+    adapter.sequence = adapter.sequence.wrapping_add(1);
+    let sequence = adapter.sequence;
+    let id = ControllerId(u64::from(device_id as u32) + 1);
+    let Some(update) = adapter
+        .controllers
+        .remove_merged(id, event_time_ns.max(0) as u64, sequence)
+    else {
+        return -1;
+    };
+    accept_update(&mut adapter, update)
+}
+
+fn accept_update(adapter: &mut Bridge, update: gpsx_input::MergedControllerUpdate) -> i64 {
+    if adapter.edges.overflows() != 0 || adapter.edges.push_batch(&update.transitions).is_err() {
         return -1;
     }
     while adapter.edges.pop().is_some() {}
@@ -96,33 +122,20 @@ pub extern "system" fn Java_com_gpsx_tv_remoteplay_GpsxInputBridge_nativeUpdate(
         | (i64::from(adapter.merged.right_trigger) << 40)
 }
 
+// One additional primitive JNI read returns all four signed sticks, low lane first.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_gpsx_tv_remoteplay_GpsxInputBridge_nativeAxis(
-    _env: *mut c_void,
-    _class: *mut c_void,
-    axis: i32,
-) -> i32 {
-    let Ok(adapter) = bridge().lock() else {
-        return 0;
-    };
-    let axis = match axis {
-        0 => Axis::LeftX,
-        1 => Axis::LeftY,
-        2 => Axis::RightX,
-        3 => Axis::RightY,
-        _ => return 0,
-    };
-    i32::from(adapter.merged.stick(axis).0)
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_gpsx_tv_remoteplay_GpsxInputBridge_nativeOverflowCount(
+pub extern "system" fn Java_com_gpsx_tv_remoteplay_GpsxInputBridge_nativeSticks(
     _env: *mut c_void,
     _class: *mut c_void,
 ) -> i64 {
-    bridge()
-        .lock()
-        .map_or(-1, |adapter| adapter.edges.overflows() as i64)
+    let Ok(adapter) = bridge().lock() else {
+        return 0;
+    };
+    let lane = |axis| i64::from(adapter.merged.stick(axis).0 as u16);
+    lane(Axis::LeftX)
+        | (lane(Axis::LeftY) << 16)
+        | (lane(Axis::RightX) << 32)
+        | (lane(Axis::RightY) << 48)
 }
 
 #[unsafe(no_mangle)]
@@ -203,6 +216,24 @@ fn clamp_axis(value: i32) -> i16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disconnect_releases_slots_and_keeps_other_pad() {
+        let null = std::ptr::null_mut();
+        Java_com_gpsx_tv_remoteplay_GpsxInputBridge_nativeReset(null, null);
+        let update = Java_com_gpsx_tv_remoteplay_GpsxInputBridge_nativeUpdate;
+        let remove = Java_com_gpsx_tv_remoteplay_GpsxInputBridge_nativeRemove;
+        assert_eq!(update(null, null, 1, 1, 0, 0, -1, 2, -3, 4, 1), 1);
+        assert_eq!(
+            Java_com_gpsx_tv_remoteplay_GpsxInputBridge_nativeSticks(null, null),
+            0x0004_fffd_0002_ffff
+        );
+        for id in 2..40 {
+            assert_eq!(update(null, null, id, 2, 0, 0, 0, 0, 0, 0, 2 * id), 3);
+            assert_eq!(remove(null, null, id, 2 * id + 1), 1);
+        }
+        assert_eq!(remove(null, null, 1, 90), 0);
+    }
 
     #[test]
     fn axis_clamping_is_total() {

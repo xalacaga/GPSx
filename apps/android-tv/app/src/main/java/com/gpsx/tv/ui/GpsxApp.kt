@@ -62,6 +62,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Brush
+import com.gpsx.tv.remoteplay.CodecPreference
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.RectangleShape
@@ -157,7 +158,7 @@ fun GpsxApp() {
 @Composable
 fun GpsxApp(engine: RemotePlayEngine, retroSession: RetroSession) {
     val context = LocalContext.current
-    var state by remember { mutableStateOf(AppUiState()) }
+    var state by remember { mutableStateOf(AppUiState(quality = engine.qualityPreference)) }
     var remote by remember { mutableStateOf(engine.snapshot()) }
     var controllers by remember { mutableStateOf(emptyList<ConnectedGameController>()) }
     val firstLegalFocusRequester = remember { FocusRequester() }
@@ -184,7 +185,10 @@ fun GpsxApp(engine: RemotePlayEngine, retroSession: RetroSession) {
     }
 
     DisposableEffect(controllerMonitor) {
-        controllerMonitor.start { controllers = it }
+        controllerMonitor.start { pads ->
+            controllers = pads
+            engine.keepConnectedPads(pads.map { it.deviceId }.toSet())
+        }
         onDispose(controllerMonitor::close)
     }
 
@@ -217,6 +221,10 @@ fun GpsxApp(engine: RemotePlayEngine, retroSession: RetroSession) {
                 }
             }
             UiAction.StopDemo -> engine.stop()
+            UiAction.CycleQuality -> {
+                state = reduce(state, action)
+                engine.qualityPreference = state.quality
+            }
             else -> state = reduce(state, action)
         }
     }
@@ -351,7 +359,7 @@ fun GpsxApp(engine: RemotePlayEngine, retroSession: RetroSession) {
                             Destination.RETRO_CONTROLS ->
                                 if (retroShelf != null) RetroControlsScreen(retroShelf.system) else ScreenFrame("", "Commandes", "") {}
                             Destination.CONTROLLERS ->
-                                ControllersScreen(controllers) {
+                                ControllersScreen(controllers, engine) {
                                     context.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
                                 }
                             Destination.DIAGNOSTICS -> DiagnosticsScreen(engine)
@@ -793,10 +801,27 @@ private fun EnvironmentBar(
 @Composable
 private fun Ps5SettingsScreen(state: AppUiState, engine: RemotePlayEngine, dispatch: (UiAction) -> Unit) {
     var decoderLowLatency by remember { mutableStateOf(engine.decoderLowLatency) }
+    var target by remember { mutableStateOf(engine.audioTargetMs) }
+    var codec by remember { mutableStateOf(engine.codecPreference) }
     var streamStats by remember { mutableStateOf(engine.showStreamStats) }
     ScreenFrame("", "Réglages PS5", "Remote Play et Cloud PS Plus · appliqués à la session suivante.") {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            SettingRow("Qualité vidéo", "Auto, 720p60 ou 1080p60", state.quality.label) { dispatch(UiAction.CycleQuality) }
+            SettingRow("Qualité PS5", "Auto selon la session précédente · 60 fps · * expérimental", state.quality.label) {
+                dispatch(UiAction.CycleQuality)
+            }
+            SettingRow("Codec PS5", "H.264 si le décodage matériel HEVC est indisponible", codec.label) {
+                codec = CodecPreference.entries[(codec.ordinal + 1) % CodecPreference.entries.size]
+                engine.codecPreference = codec
+            }
+            SettingRow("Tampon audio PS5", "40 ms par défaut · augmenter en cas de coupures · 25 ms expérimental", "$target ms") {
+                target = when (target) {
+                    25 -> 40
+                    40 -> 60
+                    60 -> 80
+                    else -> 25
+                }
+                engine.audioTargetMs = target
+            }
             SettingRow(
                 "Mode faible latence",
                 "Options faible latence du décodeur vidéo · à couper si l’image se fige (session suivante)",
@@ -1008,7 +1033,7 @@ private fun StreamMetricsOverlay(engine: RemotePlayEngine, modifier: Modifier) {
     Text(
         String.format(
             java.util.Locale.FRANCE,
-            "%dp %s · %.1f fps · affichées %d · décodage %.0f ms · %.1f Mb/s · RTT %.0f ms · pertes %.1f %% · images perdues %d · son %s",
+            "%dp %s · %.1f fps · affichées %d · décodage %.0f ms · %.1f Mb/s · RTT %.0f ms · pertes %.1f %% · perdues %d\nRetard %d · son %s · coupures %d · débordements %d\nFile vidéo %s · tampon audio %s · entrée locale %s · %s",
             current.height,
             com.gpsx.tv.diagnostics.decodedCodecLabel(current.videoDecodedCodec),
             current.fps,
@@ -1018,7 +1043,14 @@ private fun StreamMetricsOverlay(engine: RemotePlayEngine, modifier: Modifier) {
             current.rttMs,
             current.packetLoss * 100,
             current.framesLost,
+            current.videoFramesDroppedLate,
             audioLabel(current, engine.audioRouteLabel(current.audioDeviceId)),
+            current.audioUnderflows,
+            current.audioOverflows,
+            current.videoQueueDepth.takeIf { it >= 0 }?.toString() ?: "—",
+            if (current.audioTargetMs > 0) "${current.audioDepthMs}/${current.audioTargetMs} ms" else "—",
+            engine.inputAgeMs?.let { "$it ms" } ?: "—",
+            engine.testRecorder?.liveHint?.label.orEmpty(),
         ),
         color = SoftWhite,
         fontSize = 11.sp,
@@ -1189,6 +1221,7 @@ internal fun LabeledInput(
 @Composable
 private fun ControllersScreen(
     controllers: List<ConnectedGameController>,
+    engine: RemotePlayEngine,
     onOpenBluetooth: () -> Unit,
 ) {
     val responsive = LocalResponsiveLayout.current
@@ -1241,6 +1274,23 @@ private fun ControllersScreen(
                         accent = if (index == 0) Signal else Chalk,
                         modifier = Modifier.weight(1f),
                     )
+                }
+            }
+            var rumble by remember { mutableStateOf(engine.vibrations) }
+            var swapView by remember { mutableStateOf(engine.xboxViewAsTouch) }
+            SettingRow("Vibrations PS5", "Manette active · si Android expose son moteur", yesNo(rumble)) {
+                rumble = !rumble
+                engine.vibrations = rumble
+            }
+            SettingRow("Xbox · bouton View", "Échange View et Partage si Android transmet Partage", if (swapView) "Clic pavé tactile" else "Créer") {
+                swapView = !swapView
+                engine.xboxViewAsTouch = swapView
+            }
+            controllers.forEach { controller ->
+                val id = controller.deviceId
+                var zone by remember(id) { mutableStateOf(engine.deadZone(id)) }
+                SettingRow("Zone morte · ${controller.name}", "Sticks PS5 et rétro · jusqu’à la déconnexion", "$zone %") {
+                    zone = engine.cycleDeadZone(id)
                 }
             }
             MiniPanel("Entrées actives", "DualSense, Xbox et manettes Android standard : touches, HAT, axes et gâchettes analogiques", "ANDROID", Modifier.fillMaxWidth())

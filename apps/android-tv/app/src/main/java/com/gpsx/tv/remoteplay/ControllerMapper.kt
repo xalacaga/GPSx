@@ -31,7 +31,7 @@ internal object Ps5ButtonMask {
 }
 
 /** Maps Android's standard gamepad layout to the PS5 controller model used by the core. */
-internal fun androidKeyToPs5Button(vendorId: Int, keyCode: Int): Int? =
+internal fun androidKeyToPs5Button(vendorId: Int, keyCode: Int, swapView: Boolean = false): Int? =
     when (keyCode) {
         KeyEvent.KEYCODE_BUTTON_A -> Ps5ButtonMask.CROSS
         KeyEvent.KEYCODE_BUTTON_B -> Ps5ButtonMask.CIRCLE
@@ -45,9 +45,11 @@ internal fun androidKeyToPs5Button(vendorId: Int, keyCode: Int): Int? =
         KeyEvent.KEYCODE_BUTTON_R1 -> Ps5ButtonMask.R1
         KeyEvent.KEYCODE_BUTTON_THUMBL -> Ps5ButtonMask.L3
         KeyEvent.KEYCODE_BUTTON_THUMBR -> Ps5ButtonMask.R3
-        KeyEvent.KEYCODE_BUTTON_SELECT -> Ps5ButtonMask.CREATE
+        KeyEvent.KEYCODE_BUTTON_SELECT -> if (vendorId == 0x045e && swapView) Ps5ButtonMask.TOUCHPAD else Ps5ButtonMask.CREATE
         KeyEvent.KEYCODE_BUTTON_START -> Ps5ButtonMask.OPTIONS
         KeyEvent.KEYCODE_BUTTON_MODE -> Ps5ButtonMask.PLAYSTATION
+        KeyEvent.KEYCODE_MEDIA_RECORD ->
+            if (vendorId != 0x045e) null else if (swapView) Ps5ButtonMask.CREATE else Ps5ButtonMask.TOUCHPAD
         // AOSP's DualSense fallback key layout exposes the touchpad click as BUTTON_1.
         KeyEvent.KEYCODE_BUTTON_1 -> if (vendorId == SONY_VENDOR_ID) Ps5ButtonMask.TOUCHPAD else null
         else -> null
@@ -87,7 +89,7 @@ internal fun sonyHidScanCodeToPs5Button(scanCode: Int): Int? =
  * through Generic.kl; Sony kernel drivers never report those two buttons, and the AOSP DualSense
  * fallback layout maps them to face buttons instead.
  */
-private fun InputDevice.usesSonyRawHidLayout(): Boolean =
+internal fun InputDevice.usesSonyRawHidLayout(): Boolean =
     vendorId == SONY_VENDOR_ID &&
         hasKeys(KeyEvent.KEYCODE_BUTTON_C, KeyEvent.KEYCODE_BUTTON_Z).all { it }
 
@@ -131,6 +133,9 @@ internal class QuitChord {
 
 private data class PlatformControllerState(
     var buttons: Int = 0,
+    var hat: Int = 0,
+    var digitalL2: Boolean = false,
+    var digitalR2: Boolean = false,
     var l2: Int = 0,
     var r2: Int = 0,
     var leftX: Int = 0,
@@ -147,7 +152,11 @@ private data class PlatformControllerState(
 class ControllerMapper(
     private val sink: (ControllerState) -> Unit,
     private val onQuitChord: () -> Unit = {},
+    private val deadZone: (Int) -> Int = { 0 },
+    private val onSubmitted: (Int, Long) -> Unit = { _, _ -> },
+    private val viewAsTouch: () -> Boolean = { false },
 ) {
+    private val touch = PadContacts()
     private val controllers = mutableMapOf<Int, PlatformControllerState>()
     private val rawHidLayout = mutableMapOf<Int, Boolean>()
     private val bridge = GpsxInputBridge()
@@ -167,7 +176,9 @@ class ControllerMapper(
      * L1+R1+OPTIONS made the next stream quit one second after the first pad movement.
      */
     fun reset() {
+        touch.clear()
         controllers.clear()
+        rawHidLayout.clear()
         quitChord.reset()
         main.removeCallbacks(quitIfStillHeld)
         bridge.reset()
@@ -191,10 +202,10 @@ class ControllerMapper(
             return true
         }
         when (event.keyCode) {
-            KeyEvent.KEYCODE_BUTTON_L2 -> state.l2 = if (pressed) 255 else 0
-            KeyEvent.KEYCODE_BUTTON_R2 -> state.r2 = if (pressed) 255 else 0
+            KeyEvent.KEYCODE_BUTTON_L2 -> state.digitalL2 = pressed
+            KeyEvent.KEYCODE_BUTTON_R2 -> state.digitalR2 = pressed
             else -> {
-                val mask = androidKeyToPs5Button(event.device?.vendorId ?: 0, event.keyCode)
+                val mask = androidKeyToPs5Button(event.device?.vendorId ?: 0, event.keyCode, viewAsTouch())
                 if (mask == null) {
                     if (pressed && KeyEvent.isGamepadButton(event.keyCode)) logPad("unmapped button code ${event.keyCode} scan 0x${event.scanCode.toString(16)}")
                     return false
@@ -222,23 +233,43 @@ class ControllerMapper(
         runCatching { Log.i(PAD_LOG_TAG, message) }
     }
 
+    fun touchpad(event: MotionEvent): Boolean {
+        if (!event.isFromSource(InputDevice.SOURCE_TOUCHPAD) || event.device?.vendorId != SONY_VENDOR_ID) return false
+        val device = event.device ?: return false
+        val x = device.getMotionRange(MotionEvent.AXIS_X, event.source) ?: return false
+        val y = device.getMotionRange(MotionEvent.AXIS_Y, event.source) ?: return false
+        if (x.range <= 0f || y.range <= 0f) return false
+        val action = event.actionMasked
+        if (action !in TOUCH_ACTIONS) return false
+        touch.clear(event.deviceId)
+        if (action != MotionEvent.ACTION_CANCEL && action != MotionEvent.ACTION_UP) {
+            for (i in 0 until event.pointerCount) {
+                if (action == MotionEvent.ACTION_POINTER_UP && i == event.actionIndex) continue
+                touch.add(event.deviceId, event.getPointerId(i), (event.getX(i) - x.min) / x.range, (event.getY(i) - y.min) / y.range)
+            }
+        }
+        emit(event.deviceId, event.eventTime * 1_000_000L, controllers.getOrPut(event.deviceId, ::PlatformControllerState))
+        return true
+    }
+
     fun motion(event: MotionEvent): Boolean {
         if (event.action != MotionEvent.ACTION_MOVE || event.source and InputDevice.SOURCE_JOYSTICK == 0) return false
         val state = controllers.getOrPut(event.deviceId, ::PlatformControllerState)
-        state.leftX = event.axis(MotionEvent.AXIS_X).stick()
-        state.leftY = event.axis(MotionEvent.AXIS_Y).stick()
-        state.rightX = event.axis(MotionEvent.AXIS_Z).stick()
-        state.rightY = event.axis(MotionEvent.AXIS_RZ).stick()
-        if (isRawHid(event.device)) {
-            // Raw HID reports L2/R2 pressure as Rx/Ry, which Android centres on -1..1.
-            state.l2 = event.rangeFraction(MotionEvent.AXIS_RX).trigger()
-            state.r2 = event.rangeFraction(MotionEvent.AXIS_RY).trigger()
-        } else {
-            state.l2 = maxOf(event.axis(MotionEvent.AXIS_LTRIGGER), event.axis(MotionEvent.AXIS_BRAKE)).trigger()
-            state.r2 = maxOf(event.axis(MotionEvent.AXIS_RTRIGGER), event.axis(MotionEvent.AXIS_GAS)).trigger()
+        val zone = deadZone(event.deviceId)
+        val raw = isRawHid(event.device)
+        event.forEachPadSample(raw, zone) { time, x, y, rx, ry, l2, r2, hat ->
+            if (time != event.eventTime && state.hat == hat &&
+                (state.l2 == 0) == (l2 == 0) && (state.r2 == 0) == (r2 == 0)
+            ) return@forEachPadSample
+            state.leftX = x
+            state.leftY = y
+            state.rightX = rx
+            state.rightY = ry
+            state.l2 = l2
+            state.r2 = r2
+            state.hat = hat
+            emit(event.deviceId, time * 1_000_000L, state)
         }
-        state.buttons = state.buttons.withHat(event.axis(MotionEvent.AXIS_HAT_X), event.axis(MotionEvent.AXIS_HAT_Y))
-        emit(event.deviceId, event.eventTime * 1_000_000L, state)
         return true
     }
 
@@ -250,15 +281,19 @@ class ControllerMapper(
         val buttons = if (quitChord.isHeld(deviceId)) state.buttons and QUIT_CHORD.inv() else state.buttons
         bridge.normalize(
             deviceId,
-            buttons,
-            state.l2,
-            state.r2,
+            buttons or state.hat,
+            triggerValue(state.l2, state.digitalL2),
+            triggerValue(state.r2, state.digitalR2),
             state.leftX,
             state.leftY,
             state.rightX,
             state.rightY,
             eventTimeNs,
-        )?.let(sink)
+        )?.let {
+            touch.applyTo(it)
+            sink(it)
+            onSubmitted(deviceId, eventTimeNs / 1_000_000L)
+        }
     }
 
     // Android assigns a new device ID when a pad reconnects, so the cached layout never goes stale.
@@ -270,24 +305,104 @@ class ControllerMapper(
         keyCode == KeyEvent.KEYCODE_DPAD_UP || keyCode == KeyEvent.KEYCODE_DPAD_DOWN ||
             keyCode == KeyEvent.KEYCODE_DPAD_LEFT || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT
 
-    private fun MotionEvent.axis(axis: Int): Float = getAxisValue(axis).coerceIn(-1f, 1f)
-
-    /** Position of [axis] within its reported range, 0 at rest and 1 fully pressed. */
-    private fun MotionEvent.rangeFraction(axis: Int): Float {
-        val range = device?.getMotionRange(axis, source) ?: return 0f
-        if (range.range <= 0f) return 0f
-        return (getAxisValue(axis) - range.min) / range.range
+    fun disconnect(deviceId: Int) {
+        touch.clear(deviceId)
+        rawHidLayout.remove(deviceId)
+        if (controllers.remove(deviceId) != null) {
+            quitChord.update(deviceId, 0)
+            bridge.remove(deviceId, android.os.SystemClock.uptimeMillis() * 1_000_000L)?.let { touch.applyTo(it); sink(it) }
+        }
     }
-    private fun Float.stick(): Int = (this * Short.MAX_VALUE).roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-    private fun Float.trigger(): Int = (coerceIn(0f, 1f) * 255).roundToInt()
+}
 
-    private fun Int.withHat(x: Float, y: Float): Int {
-        val dpadMask = Ps5ButtonMask.DPAD_UP or Ps5ButtonMask.DPAD_DOWN or Ps5ButtonMask.DPAD_LEFT or Ps5ButtonMask.DPAD_RIGHT
-        var result = this and dpadMask.inv()
-        if (x < -0.5f) result = result or Ps5ButtonMask.DPAD_LEFT
-        if (x > 0.5f) result = result or Ps5ButtonMask.DPAD_RIGHT
-        if (y < -0.5f) result = result or Ps5ButtonMask.DPAD_UP
-        if (y > 0.5f) result = result or Ps5ButtonMask.DPAD_DOWN
-        return result
+internal fun triggerValue(analog: Int, digital: Boolean): Int =
+    if (analog == 0 && digital) 255 else analog
+
+/** Z/RZ are the standard right stick. Some Android drivers expose RX/RY instead. */
+internal fun useRotationAxes(rawSony: Boolean, hasZPair: Boolean, hasRotationPair: Boolean) =
+    !rawSony && !hasZPair && hasRotationPair
+
+private fun MotionEvent.padAxis(id: Int, pos: Int): Float =
+    (if (pos == historySize) getAxisValue(id) else getHistoricalAxisValue(id, pos)).coerceIn(-1f, 1f)
+
+private fun MotionEvent.pressure(id: Int, pos: Int): Float {
+    val value = if (pos == historySize) getAxisValue(id) else getHistoricalAxisValue(id, pos)
+    val range = device?.getMotionRange(id, source)
+    return if (range == null || range.range <= 0f) value else (value - range.min) / range.range
+}
+
+private fun Float.asStick(zone: Int) = (calibratedAxis(this, zone) * Short.MAX_VALUE).roundToInt()
+private fun Float.asTrigger() = (coerceIn(0f, 1f) * 255).roundToInt()
+
+/** Shared Android capture for the streaming and retro adapters. Replay oldest first. */
+internal inline fun MotionEvent.forEachPadSample(
+    raw: Boolean,
+    zone: Int,
+    emit: (Long, Int, Int, Int, Int, Int, Int, Int) -> Unit,
+) {
+    val pad = device
+    val rotate = useRotationAxes(
+        raw,
+        pad?.getMotionRange(MotionEvent.AXIS_Z, source) != null && pad.getMotionRange(MotionEvent.AXIS_RZ, source) != null,
+        pad?.getMotionRange(MotionEvent.AXIS_RX, source) != null && pad.getMotionRange(MotionEvent.AXIS_RY, source) != null,
+    )
+    for (pos in 0..historySize) {
+        val x = padAxis(MotionEvent.AXIS_HAT_X, pos)
+        val y = padAxis(MotionEvent.AXIS_HAT_Y, pos)
+        var hat = 0
+        if (x < -0.5f) hat = hat or Ps5ButtonMask.DPAD_LEFT
+        if (x > 0.5f) hat = hat or Ps5ButtonMask.DPAD_RIGHT
+        if (y < -0.5f) hat = hat or Ps5ButtonMask.DPAD_UP
+        if (y > 0.5f) hat = hat or Ps5ButtonMask.DPAD_DOWN
+        val left = if (raw) pressure(MotionEvent.AXIS_RX, pos) else
+            maxOf(pressure(MotionEvent.AXIS_LTRIGGER, pos), pressure(MotionEvent.AXIS_BRAKE, pos))
+        val right = if (raw) pressure(MotionEvent.AXIS_RY, pos) else
+            maxOf(pressure(MotionEvent.AXIS_RTRIGGER, pos), pressure(MotionEvent.AXIS_GAS, pos))
+        emit(
+            if (pos == historySize) eventTime else getHistoricalEventTime(pos),
+            padAxis(MotionEvent.AXIS_X, pos).asStick(zone), padAxis(MotionEvent.AXIS_Y, pos).asStick(zone),
+            padAxis(if (rotate) MotionEvent.AXIS_RX else MotionEvent.AXIS_Z, pos).asStick(zone),
+            padAxis(if (rotate) MotionEvent.AXIS_RY else MotionEvent.AXIS_RZ, pos).asStick(zone),
+            left.asTrigger(), right.asTrigger(), hat,
+        )
+    }
+}
+
+internal fun calibratedAxis(value: Float, percent: Int): Float {
+    val threshold = percent.coerceIn(0, 25) * 0.01f
+    val magnitude = kotlin.math.abs(value).coerceAtMost(1f)
+    if (magnitude <= threshold) return 0f
+    return kotlin.math.sign(value) * ((magnitude - threshold) / (1f - threshold))
+}
+
+private val TOUCH_ACTIONS = setOf(
+    MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_MOVE,
+    MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_CANCEL,
+)
+
+/** One physical touch surface at a time, two contacts, in PS5 coordinates. */
+internal class PadContacts {
+    private var owner: Int? = null
+    private val contacts = ArrayList<com.metallic.chiaki.lib.ControllerTouch>(2)
+
+    fun clear(id: Int? = null) {
+        if (id == null || id == owner) {
+            contacts.clear()
+            owner = null
+        }
+    }
+
+    fun add(device: Int, pointer: Int, x: Float, y: Float) {
+        if ((owner != null && owner != device) || contacts.size == 2) return
+        owner = device
+        contacts += com.metallic.chiaki.lib.ControllerTouch(
+            (x.coerceIn(0f, 1f) * 1919).roundToInt().toUShort(),
+            (y.coerceIn(0f, 1f) * 1079).roundToInt().toUShort(),
+            pointer.toByte(),
+        )
+    }
+
+    fun applyTo(state: ControllerState) {
+        contacts.forEachIndexed { index, contact -> state.touches[index] = contact.copy() }
     }
 }

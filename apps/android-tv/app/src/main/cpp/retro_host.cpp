@@ -164,6 +164,11 @@ struct Host {
     std::string system_dir;
     std::string save_dir;
     std::string sram_path;
+    std::vector<uint8_t> saved_sram;
+    std::thread save_writer;
+    std::atomic<bool> save_busy{false};
+    bool save_ok = true;
+    bool valid_primary = false;
     std::vector<uint8_t> game_data;
     std::string game_path;
     // Core options chosen by GPSx (key → value); other options keep the core's defaults.
@@ -697,22 +702,62 @@ void load_sram(Host& host) {
     void* memory = host.core.get_memory_data(kMemorySaveRam);
     const size_t size = host.core.get_memory_size(kMemorySaveRam);
     if (memory == nullptr || size == 0) return;
-    std::vector<uint8_t> saved;
-    if (read_file(host.sram_path, saved) && saved.size() == size) std::memcpy(memory, saved.data(), size);
+    for (const char* suffix : {"", ".bak"}) {
+        std::ifstream file(host.sram_path + suffix, std::ios::binary | std::ios::ate);
+        if (!file || file.tellg() != static_cast<std::streamoff>(size)) continue;
+        host.saved_sram.resize(size);
+        file.seekg(0);
+        if (file.read(reinterpret_cast<char*>(host.saved_sram.data()), static_cast<std::streamsize>(size))) {
+            std::memcpy(memory, host.saved_sram.data(), size);
+            host.valid_primary = *suffix == 0;
+            return;
+        }
+        host.saved_sram.clear();
+    }
 }
 
-void save_sram(Host& host) {
-    void* memory = host.core.get_memory_data(kMemorySaveRam);
+bool write_snapshot(const std::string& path, const std::vector<uint8_t>& data) {
+    const auto temp = path + ".part";
+    FILE* file = std::fopen(temp.c_str(), "wb");
+    if (!file) return false;
+    bool ok = std::fwrite(data.data(), 1, data.size(), file) == data.size() &&
+              std::fflush(file) == 0 && fsync(fileno(file)) == 0;
+    if (std::fclose(file) != 0) ok = false;
+    if (ok && std::rename(temp.c_str(), path.c_str()) == 0) return true;
+    std::remove(temp.c_str());
+    return false;
+}
+
+// Only the core thread touches live RAM. One immutable copy may be in flight.
+// Skip a busy checkpoint. At shutdown the session worker joins and retries synchronously.
+void save_sram(Host& host, bool final) {
+    if (!final && host.save_busy.load()) return;
+    if (host.save_writer.joinable()) host.save_writer.join();
+    const auto* memory = static_cast<const uint8_t*>(host.core.get_memory_data(kMemorySaveRam));
     const size_t size = host.core.get_memory_size(kMemorySaveRam);
-    if (memory == nullptr || size == 0) return;
-    const std::string partial = host.sram_path + ".part";
-    {
-        std::ofstream file(partial, std::ios::binary | std::ios::trunc);
-        if (!file) return;
-        file.write(static_cast<const char*>(memory), static_cast<std::streamsize>(size));
-        if (!file) return;
+    if (!memory || !size) return;
+    if (host.valid_primary && host.saved_sram.size() == size &&
+        std::memcmp(memory, host.saved_sram.data(), size) == 0) {
+        host.save_ok = true;
+        return;
     }
-    std::rename(partial.c_str(), host.sram_path.c_str());
+    auto write = [&host, data = std::vector<uint8_t>(memory, memory + size)]() mutable {
+        host.save_ok = (!host.valid_primary || write_snapshot(host.sram_path + ".bak", host.saved_sram)) &&
+                       write_snapshot(host.sram_path, data);
+        if (host.save_ok) {
+            host.saved_sram = std::move(data);
+            host.valid_primary = true;
+        } else {
+            __android_log_print(ANDROID_LOG_ERROR, kTag, "SRAM save failed");
+        }
+        host.save_busy.store(false);
+    };
+    if (final) {
+        write();
+    } else {
+        host.save_busy.store(true);
+        host.save_writer = std::thread(std::move(write));
+    }
 }
 
 void unload(Host* host) {
@@ -742,6 +787,7 @@ void run_loop(Host* host) {
     const double fps = host->av.timing.fps > 1.0 ? host->av.timing.fps : 60.0;
     const auto frame_time = std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(1.0 / fps));
     auto next = clock::now();
+    auto checkpoint = next + std::chrono::seconds(45);
     while (host->running.load() && !host->shutdown_requested.load()) {
         if (host->audio_open) {
             if (host->ring.fill() >= kTargetFill) {
@@ -755,6 +801,10 @@ void run_loop(Host* host) {
         if (host->disk_swap.exchange(false)) swap_disk(host);
         sample_input(host);
         host->core.run();
+        if (clock::now() >= checkpoint) {
+            save_sram(*host, false);
+            checkpoint = clock::now() + std::chrono::seconds(45);
+        }
         host->frames_run.fetch_add(1, std::memory_order_relaxed);
     }
 }
@@ -985,14 +1035,15 @@ JNIEXPORT jlongArray JNICALL Java_com_gpsx_tv_retro_RetroNative_nativeStats(JNIE
 }
 
 // Stops the core thread, writes the save RAM, unloads the core and frees the host.
-JNIEXPORT void JNICALL Java_com_gpsx_tv_retro_RetroNative_nativeClose(JNIEnv*, jobject, jlong handle) {
+JNIEXPORT jboolean JNICALL Java_com_gpsx_tv_retro_RetroNative_nativeClose(JNIEnv*, jobject, jlong handle) {
     std::lock_guard lock(g_host_mutex);
     auto* host = reinterpret_cast<Host*>(handle);
-    if (host == nullptr || host != g_host) return;
+    if (host == nullptr || host != g_host) return JNI_FALSE;
     host->running.store(false);
     if (host->thread.joinable()) host->thread.join();
     close_audio(*host);
-    save_sram(*host);
+    save_sram(*host, true);
+    const bool saved = host->save_ok;
     {
         std::lock_guard window_lock(host->window_mutex);
         if (host->window != nullptr) ANativeWindow_release(host->window);
@@ -1004,6 +1055,7 @@ JNIEXPORT void JNICALL Java_com_gpsx_tv_retro_RetroNative_nativeClose(JNIEnv*, j
                         static_cast<unsigned long long>(host->frames_run.load()), static_cast<unsigned long long>(host->frames_shown.load()),
                         static_cast<unsigned long long>(host->ring.underruns()), static_cast<unsigned long long>(host->ring.overflow_frames()));
     delete host;
+    return saved ? JNI_TRUE : JNI_FALSE;
 }
 
 }  // extern "C"

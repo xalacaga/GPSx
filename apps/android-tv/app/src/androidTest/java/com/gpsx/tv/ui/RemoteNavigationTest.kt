@@ -11,8 +11,10 @@ import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performKeyInput
@@ -63,6 +65,12 @@ class RemoteNavigationTest {
             assertFullyWithinWindow(title)
             navigationNode.assertIsFocused().assertIsSelected()
 
+            // With no NAS credentials, the settings screen can open the share editor.
+            if (composeRule.onAllNodesWithTag("retro-share").fetchSemanticsNodes().isNotEmpty()) {
+                instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+                composeRule.onNodeWithTag("retro-share").assertDoesNotExist()
+                composeRule.onNodeWithText(title).assertIsDisplayed()
+            }
             instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
             composeRule.waitUntil(timeoutMillis = 2_000) {
                 composeRule.onAllNodesWithText(greetingFor(java.time.LocalTime.now().hour)).fetchSemanticsNodes().isNotEmpty()
@@ -91,7 +99,8 @@ class RemoteNavigationTest {
     fun registrationFieldsTraverseWithVerticalDpad() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         repeat(10) { instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_LEFT) }
-        repeat(2) { instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT) }
+        composeRule.onNodeWithTag("console-ps5").performScrollTo()
+            .performSemanticsAction(SemanticsActions.RequestFocus).assertIsFocused()
         instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER)
         composeRule.waitUntil(timeoutMillis = 2_000) {
             composeRule.onAllNodesWithText("Session PS5").fetchSemanticsNodes().isNotEmpty()
@@ -118,5 +127,20 @@ class RemoteNavigationTest {
             "$text ends outside the window: $bounds",
             bounds.right <= displayMetrics.widthPixels && bounds.bottom <= displayMetrics.heightPixels,
         )
+    }
+
+    @Test fun ps5SettingsCanBeChangedAndRestored() {
+        composeRule.onNodeWithTag("console-ps5").performScrollTo().performClick()
+        composeRule.onNode(hasText("Réglages") and hasClickAction()).performClick()
+        composeRule.onNodeWithText("Réglages PS5").assertIsDisplayed()
+        for ((label, count) in listOf("Qualité PS5" to StreamQuality.entries.size, "Codec PS5" to 3, "Tampon audio PS5" to 4)) {
+            val row = composeRule.onNode(hasText(label) and hasClickAction()).performScrollTo()
+            val text = androidx.compose.ui.semantics.SemanticsProperties.Text
+            val original = row.fetchSemanticsNode().config[text]
+            row.performClick()
+            assertTrue(original != row.fetchSemanticsNode().config[text])
+            repeat(count - 1) { row.performClick() }
+            assertEquals(original, row.fetchSemanticsNode().config[text])
+        }
     }
 }

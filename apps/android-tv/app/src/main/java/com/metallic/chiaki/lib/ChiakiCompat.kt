@@ -88,6 +88,10 @@ data class StreamMetrics(
     val videoFramesDroppedLate: Long = 0,
     /** Codec actually decoded, read from the stream: 0 none yet, 1 H.264, 2 H.265. */
     val videoDecodedCodec: Int = 0,
+    val videoQueueDepth: Int = -1,
+    val videoQueueBytes: Long = -1,
+    val audioDepthMs: Int = -1,
+    val audioTargetMs: Int = -1,
 )
 
 class ErrorCode(val value: Int) {
@@ -184,6 +188,8 @@ class Session(connectInfo: ConnectInfo, logFile: String? = null) : AutoCloseable
             values[0], values[1], values[2].toLong(), values[3], values[4], values[5].toInt(), values[6].toInt(),
             at(7).toInt(), at(8).toLong(), at(9).toLong(), at(10).toLong(), at(11).toLong(), at(12).toInt(),
             at(13).toLong(), at(14).toLong(), at(15).toLong(), at(16), at(17).toLong(), at(18).toInt(),
+            values.getOrNull(19)?.toInt() ?: -1, values.getOrNull(20)?.toLong() ?: -1,
+            values.getOrNull(21)?.toInt() ?: -1, values.getOrNull(22)?.toInt() ?: -1,
         )
     }
 
@@ -338,6 +344,8 @@ fun discoveryWakeup(host: String, userCredential: Long, ps5: Boolean): ErrorCode
     ErrorCode(ChiakiNative.discoveryServiceWakeup(0L, host, userCredential, ps5))
 
 /** Audio API for sessions created afterwards: false = automatic (AAudio, then OpenSL ES), true = OpenSL ES only. */
+fun setAudioTargetMs(ms: Int) = ChiakiNative.audioSetTargetMs(ms)
+
 fun setAudioCompatibilityMode(enabled: Boolean) = ChiakiNative.audioSetApiPreference(if (enabled) 1 else 0)
 
 /** Whether decoders created afterwards try the low-latency MediaCodec hints first. */
@@ -405,6 +413,7 @@ private class ChiakiNative {
         @JvmStatic external fun sessionSetControllerState(ptr: Long, state: ControllerState)
         @JvmStatic external fun sessionSetLoginPin(ptr: Long, pin: String)
         @JvmStatic external fun sessionGetMetrics(ptr: Long): DoubleArray?
+        @JvmStatic external fun audioSetTargetMs(ms: Int)
         @JvmStatic external fun audioSetApiPreference(preference: Int)
         @JvmStatic external fun audioSetPreferredDevice(deviceId: Int)
         @JvmStatic external fun videoSetLowLatencyHints(enabled: Boolean)

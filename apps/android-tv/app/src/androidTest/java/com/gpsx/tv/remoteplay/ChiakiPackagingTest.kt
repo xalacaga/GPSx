@@ -13,5 +13,6 @@ class ChiakiPackagingTest {
     @Test
     fun pinnedNativeEngineLoadsAndResolvesJni() {
         assertTrue(ErrorCode(0).toString().isNotBlank())
+        com.metallic.chiaki.lib.setAudioTargetMs(40)
     }
 }

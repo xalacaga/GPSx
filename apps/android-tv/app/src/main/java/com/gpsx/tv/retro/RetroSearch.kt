@@ -20,6 +20,7 @@ object RetroSearch {
     /** Prepares titles once, so that each key press only compares text. */
     fun index(shelves: List<RetroShelf>): List<Entry> =
         shelves.flatMap { shelf -> shelf.games.map { Entry(it, normalise(it.title)) } }
+            .sortedWith(compareBy<Entry> { it.title }.thenBy { it.game.system.ordinal })
 
     /** Games matching [query]: titles starting with it first, then by title and console; none when it is blank. */
     fun search(index: List<Entry>, query: String): List<RetroGame> {
@@ -27,14 +28,17 @@ object RetroSearch {
         if (needle.isEmpty()) return emptyList()
         val typed = needle.split(' ')
         val joined = needle.replace(" ", "")
-        return index
-            .filter { entry -> typed.all { word -> entry.words.any { it.startsWith(word) } } || joined in entry.joined }
-            .sortedWith(
-                compareBy<Entry> { !it.joined.startsWith(joined) }
-                    .thenBy { it.title }
-                    .thenBy { it.game.system.ordinal },
-            )
-            .map { it.game }
+        val prefix = ArrayList<RetroGame>()
+        val other = ArrayList<RetroGame>()
+        for (entry in index) {
+            if (entry.joined.startsWith(joined)) {
+                prefix.add(entry.game)
+            } else if (typed.all { word -> entry.words.any { it.startsWith(word) } } || joined in entry.joined) {
+                other.add(entry.game)
+            }
+        }
+        prefix.addAll(other)
+        return prefix
     }
 
     internal fun normalise(text: String): String =

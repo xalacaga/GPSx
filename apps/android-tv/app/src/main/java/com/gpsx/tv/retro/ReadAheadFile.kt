@@ -13,79 +13,107 @@ interface RandomRead : Closeable {
     fun read(position: Long, target: ByteArray, offset: Int, length: Int): Int
 }
 
-/**
- * Bounded read cache over a file on the share: [maxBlocks] blocks of [blockSize] bytes in memory,
- * oldest dropped first, and the block after the last one read fetched on [prefetch], one at a time.
- * A disc is read in long runs, so most core reads never wait for the network. A failed prefetch is
- * ignored: the read that needs the block tries again and reports the error.
- */
+/** Shared LRU for fixed-size blocks. Network I/O never holds this monitor. */
+class DiscCache(private val capacity: Int) {
+    init { require(capacity > 0) }
+    private val blocks = LinkedHashMap<Pair<ReadAheadFile, Long>, ByteArray>(capacity, 0.75f, true)
+    private var pending = false
+    private var hits = 0L
+    private var misses = 0L
+
+    @Synchronized fun stats() = Triple(hits, misses, blocks.values.sumOf { it.size })
+
+    @Synchronized internal fun get(file: ReadAheadFile, index: Long, demand: Boolean = false): ByteArray? {
+        val result = blocks[file to index]
+        if (demand) {
+            if (result == null) misses++ else hits++
+        }
+        return result
+    }
+
+    @Synchronized internal fun put(file: ReadAheadFile, index: Long, data: ByteArray) {
+        blocks[file to index] = data
+        if (blocks.size > capacity) blocks.remove(blocks.keys.first())
+    }
+
+    @Synchronized internal fun remove(file: ReadAheadFile) {
+        blocks.keys.removeAll { it.first === file }
+    }
+
+    @Synchronized internal fun reserve(file: ReadAheadFile, index: Long): Boolean {
+        if (pending || blocks.containsKey(file to index)) return false
+        pending = true
+        return true
+    }
+
+    @Synchronized internal fun release() { pending = false }
+}
+
+/** At most one speculative read per game. A miss retries failed or incomplete prefetches. */
 class ReadAheadFile(
     private val source: RandomRead,
     private val prefetch: Executor,
     private val blockSize: Int = 512 * 1024,
-    private val maxBlocks: Int = 16,
+    maxBlocks: Int = 16,
+    private val cache: DiscCache = DiscCache(maxBlocks),
 ) : Closeable {
-    private val lock = Any()
-    private val blocks =
-        object : LinkedHashMap<Long, ByteArray>(maxBlocks, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, ByteArray>?): Boolean = size > maxBlocks
-        }
-    private var prefetching = false
-    private var closed = false
-
-    val size: Long get() = source.size
+    init { require(blockSize > 0) }
+    private val io = Any()
+    @Volatile private var closed = false
+    val size = source.size
 
     fun read(position: Long, target: ByteArray, offset: Int, length: Int): Int {
+        require(position >= 0 && length >= 0 && offset >= 0 && offset <= target.size - length)
         var done = 0
-        while (done < length) {
+        while (done < length && position < size - done) {
+            if (closed) throw java.io.IOException("Closed disc")
             val at = position + done
-            if (at >= size) break
             val index = at / blockSize
-            val block = synchronized(lock) { block(index) }
-            val inBlock = (at - index * blockSize).toInt()
-            if (inBlock >= block.size) break
+            val block = cache.get(this, index, demand = true) ?: load(index)
+            val inBlock = (at % blockSize).toInt()
             val count = minOf(length - done, block.size - inBlock)
             System.arraycopy(block, inBlock, target, offset + done, count)
             done += count
-            ahead(index + 1)
+            if (inBlock + count >= blockSize / 2 && index < (size - 1) / blockSize) ahead(index + 1)
         }
         return done
     }
 
     private fun ahead(index: Long) {
-        synchronized(lock) {
-            if (closed || prefetching || index * blockSize >= size || index in blocks) return
-            prefetching = true
-        }
-        prefetch.execute {
-            synchronized(lock) {
-                if (!closed) runCatching { block(index) }
-                prefetching = false
+        if (!cache.reserve(this, index)) return
+        try {
+            prefetch.execute {
+                try {
+                    runCatching { load(index) }
+                } finally {
+                    cache.release()
+                }
             }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            cache.release()
         }
     }
 
-    /** The block at [index]; the caller holds [lock]. */
-    private fun block(index: Long): ByteArray =
-        blocks[index] ?: run {
-            val start = index * blockSize
-            val buffer = ByteArray(minOf(blockSize.toLong(), size - start).toInt())
-            var filled = 0
-            while (filled < buffer.size) {
-                val count = source.read(start + filled, buffer, filled, buffer.size - filled)
-                if (count <= 0) break
-                filled += count
-            }
-            val block = if (filled == buffer.size) buffer else buffer.copyOf(filled)
-            blocks[index] = block
-            block
+    private fun load(index: Long): ByteArray = synchronized(io) {
+        if (closed) throw java.io.IOException("Closed disc")
+        cache.get(this, index)?.let { return it }
+        val start = index * blockSize
+        val buffer = ByteArray(minOf(blockSize.toLong(), size - start).toInt())
+        var filled = 0
+        while (filled < buffer.size) {
+            val count = source.read(start + filled, buffer, filled, buffer.size - filled)
+            if (count <= 0) throw java.io.EOFException("Incomplete disc block")
+            filled += count
         }
+        cache.put(this, index, buffer)
+        buffer
+    }
 
     override fun close() {
-        synchronized(lock) {
+        synchronized(io) {
             if (closed) return
             closed = true
-            blocks.clear()
+            cache.remove(this)
             source.close()
         }
     }

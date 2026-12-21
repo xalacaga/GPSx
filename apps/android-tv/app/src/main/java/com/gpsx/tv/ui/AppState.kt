@@ -43,6 +43,11 @@ enum class StreamQuality(val label: String) {
     AUTO("Auto"),
     HD_720("720p60"),
     FULL_HD_1080("1080p60"),
+    ECO("720p · 6 Mb/s"),
+    BALANCED("1080p · 12 Mb/s"),
+    HIGH("1080p · 20 Mb/s *"),
+    ULTRA("1080p · 25 Mb/s *"),
+    MAXIMUM("1080p · 30 Mb/s *"),
 }
 
 data class AppUiState(
@@ -110,11 +115,7 @@ fun reduce(state: AppUiState, action: UiAction): AppUiState =
         UiAction.ToggleTelemetry -> state.copy(telemetryEnabled = !state.telemetryEnabled)
         UiAction.ToggleMicrophone -> state.copy(microphoneEnabled = !state.microphoneEnabled)
         UiAction.CycleQuality -> {
-            val next = when (state.quality) {
-                StreamQuality.AUTO -> StreamQuality.HD_720
-                StreamQuality.HD_720 -> StreamQuality.FULL_HD_1080
-                StreamQuality.FULL_HD_1080 -> StreamQuality.AUTO
-            }
+            val next = StreamQuality.entries[(state.quality.ordinal + 1) % StreamQuality.entries.size]
             state.copy(quality = next)
         }
     }

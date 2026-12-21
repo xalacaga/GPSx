@@ -30,6 +30,10 @@ data class StreamSample(
     val videoDecodedCodec: Int = 0,
     /** TCP connect time from the TV to the console, measured by GPSx; null for cloud or failed probes. */
     val probeRttMs: Double? = null,
+    val videoQueueDepth: Int = -1,
+    val videoQueueBytes: Long = -1,
+    val audioDepthMs: Int = -1,
+    val audioTargetMs: Int = -1,
 )
 
 /** Non-secret context captured with a test. Never holds addresses, names, keys or tokens. */
@@ -136,6 +140,12 @@ fun buildStreamTestReport(
                 .put("bitrateMbps", stats { it.bitrateMbps })
                 .put("rttMs", stats { it.rttMs })
                 .put("probeRttMs", probeStats(steady))
+                .put("rttChangeP95Ms", percentile(rttChanges(steady), 95.0) ?: JSONObject.NULL)
+                .put("healthHint", health(steady).name)
+                .put("videoQueueP95", percentile(steady.filter { it.videoQueueDepth >= 0 }.map { it.videoQueueDepth.toDouble() }, 95.0) ?: JSONObject.NULL)
+                .put("videoQueueMaxBytes", steady.maxOfOrNull { it.videoQueueBytes }?.takeIf { it >= 0 } ?: JSONObject.NULL)
+                .put("audioDepthP95Ms", percentile(steady.filter { it.audioDepthMs >= 0 }.map { it.audioDepthMs.toDouble() }, 95.0) ?: JSONObject.NULL)
+                .put("audioTargetMs", steady.lastOrNull()?.audioTargetMs?.takeIf { it > 0 } ?: JSONObject.NULL)
                 .put("decodeLatencyMs", stats { it.videoDecodeLatencyMs })
                 .put("packetLoss", stats { it.packetLoss })
                 .put("framesLost", samples.lastOrNull()?.framesLost ?: 0L)
@@ -151,7 +161,7 @@ fun buildStreamTestReport(
                 .put(
                     "audio",
                     JSONObject()
-                        .put("everPlayed", samples.any { it.audioState == 1 })
+                        .put("everPlayed", samples.any { it.audioState == 1 || it.audioState == 3 })
                         .put("finalState", samples.lastOrNull()?.audioState ?: 0)
                         .put("underflows", samples.lastOrNull()?.audioUnderflows ?: 0L)
                         .put("overflows", samples.lastOrNull()?.audioOverflows ?: 0L)

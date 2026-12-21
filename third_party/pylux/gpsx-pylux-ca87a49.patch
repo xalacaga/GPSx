@@ -26,10 +26,10 @@ index 52e65dc..3faaa9c 100644
          src/main/cpp/audio-decoder.c
          src/main/cpp/opus-decoder.h
 diff --git a/android/app/src/main/cpp/audio-output.cpp b/android/app/src/main/cpp/audio-output.cpp
-index 53157f1..2b30657 100644
+index 53157f1..b5b7b0c 100644
 --- a/android/app/src/main/cpp/audio-output.cpp
 +++ b/android/app/src/main/cpp/audio-output.cpp
-@@ -9,8 +9,17 @@
+@@ -9,8 +9,23 @@
  
  #include <oboe/Oboe.h>
  
@@ -44,10 +44,16 @@ index 53157f1..2b30657 100644
 +// is buffered, and audio beyond JITTER_MAX_MS is dropped so the delay cannot grow.
 +#define JITTER_TARGET_MS 40
 +#define JITTER_MAX_MS 120
++static std::atomic<int> gpsx_target_ms { JITTER_TARGET_MS };
++
++extern "C" void android_chiaki_audio_set_target(int ms)
++{
++	gpsx_target_ms = (ms == 25 || ms == 60 || ms == 80) ? ms : JITTER_TARGET_MS;
++}
  
  using AudioBuffer = CircularBuffer<BUFFER_CHUNKS_COUNT, BUFFER_CHUNK_SIZE>;
  
-@@ -28,16 +37,198 @@ public:
+@@ -28,16 +43,200 @@ public:
  	void onErrorAfterClose(oboe::AudioStream *stream, oboe::Result error) override;
  };
  
@@ -90,6 +96,8 @@ index 53157f1..2b30657 100644
 +	// GPSx: bytes in buf (pushed minus popped) and whether playback waits to refill to the target.
 +	std::atomic<int64_t> buffered_bytes { 0 };
 +	std::atomic<bool> prebuffering { true };
++	const int target_ms = gpsx_target_ms.load();
++	std::atomic<int> depth_ms { 0 };
  
  	AudioOutput() : stream_callback(this) {}
  };
@@ -246,7 +254,7 @@ index 53157f1..2b30657 100644
  extern "C" void *android_chiaki_audio_output_new(ChiakiLog *log)
  {
  	auto r = new AudioOutput();
-@@ -50,33 +241,33 @@ extern "C" void android_chiaki_audio_output_free(void *audio_output)
+@@ -50,33 +249,33 @@ extern "C" void android_chiaki_audio_output_free(void *audio_output)
  	if(!audio_output)
  		return;
  	auto ao = reinterpret_cast<AudioOutput *>(audio_output);
@@ -301,7 +309,7 @@ index 53157f1..2b30657 100644
  }
  
  extern "C" void android_chiaki_audio_output_frame(int16_t *buf, size_t samples_count, void *audio_output)
-@@ -85,12 +276,25 @@ extern "C" void android_chiaki_audio_output_frame(int16_t *buf, size_t samples_c
+@@ -85,12 +284,27 @@ extern "C" void android_chiaki_audio_output_frame(int16_t *buf, size_t samples_c
  
  	size_t buf_size = samples_count * sizeof(int16_t);
  	size_t pushed = ao->buf.Push(reinterpret_cast<uint8_t *>(buf), buf_size);
@@ -311,7 +319,7 @@ index 53157f1..2b30657 100644
 +		ao->overflows++;
 +}
 +
-+extern "C" void android_chiaki_audio_output_stats(void *audio_output, uint32_t out[6])
++extern "C" void android_chiaki_audio_output_stats(void *audio_output, uint32_t out[8])
 +{
 +	auto ao = reinterpret_cast<AudioOutput *>(audio_output);
 +	out[0] = ao ? (uint32_t)ao->state.load() : 0;
@@ -320,6 +328,8 @@ index 53157f1..2b30657 100644
 +	out[3] = ao ? ao->reopens.load() : 0;
 +	out[4] = ao ? ao->callbacks.load() : 0;
 +	out[5] = ao ? (uint32_t)ao->device_id.load() : 0;
++	out[6] = ao ? (uint32_t)ao->depth_ms.load() : 0;
++	out[7] = ao ? (uint32_t)ao->target_ms : 0;
  }
  
  oboe::DataCallbackResult AudioOutputCallback::onAudioReady(oboe::AudioStream *stream, void *audio_data, int32_t num_frames)
@@ -328,7 +338,7 @@ index 53157f1..2b30657 100644
  	if(stream->getFormat() != oboe::AudioFormat::I16)
  	{
  		CHIAKI_LOGE(audio_output->log, "Oboe stream has invalid format in callback");
-@@ -101,12 +305,45 @@ oboe::DataCallbackResult AudioOutputCallback::onAudioReady(oboe::AudioStream *st
+@@ -101,12 +315,46 @@ oboe::DataCallbackResult AudioOutputCallback::onAudioReady(oboe::AudioStream *st
  	size_t buf_size_requested = static_cast<size_t>(bytes_per_frame * num_frames);
  	auto buf = reinterpret_cast<uint8_t *>(audio_data);
  
@@ -337,8 +347,9 @@ index 53157f1..2b30657 100644
 +	// (owner report on PS4 cloud, GP520, 0.2.19; earlier reports counted 14 underflows and 24
 +	// overflows in 47 s). Silence is played while refilling to JITTER_TARGET_MS.
 +	int64_t bytes_per_ms = (int64_t)bytes_per_frame * stream->getSampleRate() / 1000;
-+	int64_t target = bytes_per_ms * JITTER_TARGET_MS;
++	int64_t target = bytes_per_ms * audio_output->target_ms;
 +	int64_t buffered = audio_output->buffered_bytes.load();
++	audio_output->depth_ms = (bytes_per_ms > 0 && buffered > 0) ? (int)(buffered / bytes_per_ms) : 0;
 +	if(audio_output->prebuffering.load())
 +	{
 +		if(buffered < target + (int64_t)buf_size_requested)
@@ -376,7 +387,7 @@ index 53157f1..2b30657 100644
  		memset(buf + buf_size_delivered, 0, buf_size_requested - buf_size_delivered);
  	}
  
-@@ -121,4 +358,13 @@ void AudioOutputCallback::onErrorBeforeClose(oboe::AudioStream *stream, oboe::Re
+@@ -121,4 +369,13 @@ void AudioOutputCallback::onErrorBeforeClose(oboe::AudioStream *stream, oboe::Re
  void AudioOutputCallback::onErrorAfterClose(oboe::AudioStream *stream, oboe::Result error)
  {
  	CHIAKI_LOGE(audio_output->log, "Oboe reported error after close: %s", oboe::convertToText(error));
@@ -391,15 +402,16 @@ index 53157f1..2b30657 100644
 +	schedule_task(ao, 300, true, false);
  }
 diff --git a/android/app/src/main/cpp/audio-output.h b/android/app/src/main/cpp/audio-output.h
-index b521ebe..5fa4475 100644
+index b521ebe..42c1a67 100644
 --- a/android/app/src/main/cpp/audio-output.h
 +++ b/android/app/src/main/cpp/audio-output.h
-@@ -14,6 +14,14 @@ void *android_chiaki_audio_output_new(ChiakiLog *log);
+@@ -14,6 +14,15 @@ void *android_chiaki_audio_output_new(ChiakiLog *log);
  void android_chiaki_audio_output_free(void *audio_output);
  void android_chiaki_audio_output_settings(uint32_t channels, uint32_t rate, void *audio_output);
  void android_chiaki_audio_output_frame(int16_t *buf, size_t samples_count, void *audio_output);
-+// GPSx: out = { state (0 none, 1 AAudio, 2 failed, 3 OpenSL ES), underflows, overflows, reopens, callbacks, device ID }.
-+void android_chiaki_audio_output_stats(void *audio_output, uint32_t out[6]);
++// GPSx: out = { state (0 none, 1 AAudio, 2 failed, 3 OpenSL ES), underflows, overflows, reopens, callbacks, device ID, depth ms, target ms }.
++void android_chiaki_audio_set_target(int ms);
++void android_chiaki_audio_output_stats(void *audio_output, uint32_t out[8]);
 +// GPSx: 0 = automatic (AAudio, then OpenSL ES), 1 = always OpenSL ES.
 +void android_chiaki_audio_output_set_api_preference(int preference);
 +// GPSx: Android output device ID for AAudio streams opened afterwards (0 = system routing).
@@ -410,7 +422,7 @@ index b521ebe..5fa4475 100644
  #ifdef __cplusplus
  }
 diff --git a/android/app/src/main/cpp/chiaki-jni.c b/android/app/src/main/cpp/chiaki-jni.c
-index 039a4d9..f1b1a82 100644
+index 039a4d9..d19458a 100644
 --- a/android/app/src/main/cpp/chiaki-jni.c
 +++ b/android/app/src/main/cpp/chiaki-jni.c
 @@ -436,7 +436,8 @@ JNIEXPORT void JNICALL JNI_FCN(sessionCreate)(JNIEnv *env, jobject obj, jobject
@@ -423,7 +435,7 @@ index 039a4d9..f1b1a82 100644
  	if(log_file)
  		E->ReleaseStringUTFChars(env, log_file_str, log_file);
  
-@@ -848,9 +849,39 @@ JNIEXPORT void JNICALL JNI_FCN(sessionSetSurface)(JNIEnv *env, jobject obj, jlon
+@@ -848,9 +849,45 @@ JNIEXPORT void JNICALL JNI_FCN(sessionSetSurface)(JNIEnv *env, jobject obj, jlon
  // Cheap best-effort read (same as Qt's polling timer); video_receiver-derived
  // values go through locked accessors, the rest are unlocked scalar reads. Only
  // called while a session is live and the overlay is toggled on.
@@ -431,6 +443,11 @@ index 039a4d9..f1b1a82 100644
 +JNIEXPORT void JNICALL JNI_FCN(audioSetApiPreference)(JNIEnv *env, jobject obj, jint preference)
 +{
 +	android_chiaki_audio_output_set_api_preference((int)preference);
++}
++
++JNIEXPORT void JNICALL JNI_FCN(audioSetTargetMs)(JNIEnv *env, jobject obj, jint ms)
++{
++	android_chiaki_audio_set_target(ms);
 +}
 +
 +// GPSx: low-latency decoder hints for decoders created afterwards.
@@ -460,18 +477,25 @@ index 039a4d9..f1b1a82 100644
 +	// 13-15 the video samples dropped before the decoder existed, samples queued and frames rendered;
 +	// 16 the smoothed decoder latency in milliseconds; 17 decoded frames dropped as stale;
 +	// 18 the codec being decoded (0 none yet, 1 H.264, 2 H.265).
-+	jdouble vals[19] = { 0 };
++	// 19-20 compressed video backlog (samples, bytes), 21-22 audio depth and target in ms.
++	jdouble vals[23] = { 0 };
  	AndroidChiakiSession *session = (AndroidChiakiSession *)ptr;
  	if(session)
  	{
-@@ -872,10 +903,22 @@ JNIEXPORT jdoubleArray JNICALL JNI_FCN(sessionGetMetrics)(JNIEnv *env, jobject o
+@@ -872,10 +909,28 @@ JNIEXPORT jdoubleArray JNICALL JNI_FCN(sessionGetMetrics)(JNIEnv *env, jobject o
  			vals[5] = (jdouble)session->session.connect_info.video_profile.width;
  			vals[6] = (jdouble)session->session.connect_info.video_profile.height;
  		}
-+		uint32_t audio[6] = { 0 };
++		uint32_t audio[8] = { 0 };
 +		android_chiaki_audio_output_stats(session->audio_output, audio);
 +		for(int i = 0; i < 6; i++)
 +			vals[7 + i] = (jdouble)audio[i];
++		chiaki_mutex_lock(&session->video_decoder.queue_mutex);
++		vals[19] = (jdouble)session->video_decoder.queue_count;
++		vals[20] = (jdouble)session->video_decoder.queue_bytes;
++		chiaki_mutex_unlock(&session->video_decoder.queue_mutex);
++		vals[21] = (jdouble)audio[6];
++		vals[22] = (jdouble)audio[7];
 +		vals[13] = (jdouble)session->video_decoder.samples_without_codec;
 +		vals[14] = (jdouble)session->video_decoder.samples_queued;
 +		vals[15] = (jdouble)session->video_decoder.frames_rendered;
@@ -482,10 +506,10 @@ index 039a4d9..f1b1a82 100644
 +			: 0.0;
  	}
 -	jdoubleArray arr = E->NewDoubleArray(env, 7);
-+	jdoubleArray arr = E->NewDoubleArray(env, 19);
++	jdoubleArray arr = E->NewDoubleArray(env, 23);
  	if(arr)
 -		E->SetDoubleArrayRegion(env, arr, 0, 7, vals);
-+		E->SetDoubleArrayRegion(env, arr, 0, 19, vals);
++		E->SetDoubleArrayRegion(env, arr, 0, 23, vals);
  	return arr;
  }
  

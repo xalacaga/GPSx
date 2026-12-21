@@ -14,7 +14,8 @@ import com.gpsx.tv.remoteplay.QUIT_CHORD_HOLD_MILLIS
 import com.gpsx.tv.remoteplay.androidKeyToPs5Button
 import com.gpsx.tv.remoteplay.buttonNames
 import com.gpsx.tv.remoteplay.sonyHidScanCodeToPs5Button
-import kotlin.math.roundToInt
+import com.gpsx.tv.remoteplay.forEachPadSample
+import com.gpsx.tv.remoteplay.usesSonyRawHidLayout
 
 /** RetroPad button bits, as libretro numbers its joypad buttons. */
 internal object RetroPad {
@@ -80,7 +81,11 @@ class RetroPadMapper(
     private val onDiskChord: () -> Unit = {},
     private val ports: Int = 4,
 ) {
+    var deadZone: (Int) -> Int = { 0 }
+
     private class Pad(val port: Int) {
+        var keyL2 = false
+        var keyR2 = false
         var buttons = 0
         var l2 = false
         var r2 = false
@@ -111,11 +116,11 @@ class RetroPadMapper(
     fun key(event: KeyEvent): Boolean {
         if (event.action != KeyEvent.ACTION_DOWN && event.action != KeyEvent.ACTION_UP) return false
         val pressed = event.action == KeyEvent.ACTION_DOWN
-        val sonyRaw = event.device?.let { it.vendorId == SONY_VENDOR_ID && it.hasKeys(KeyEvent.KEYCODE_BUTTON_C, KeyEvent.KEYCODE_BUTTON_Z).all { has -> has } } == true
+        val sonyRaw = event.device?.usesSonyRawHidLayout() == true
         val pad = padFor(event.deviceId) ?: return true
         when {
-            !sonyRaw && event.keyCode == KeyEvent.KEYCODE_BUTTON_L2 -> pad.l2 = pressed
-            !sonyRaw && event.keyCode == KeyEvent.KEYCODE_BUTTON_R2 -> pad.r2 = pressed
+            !sonyRaw && event.keyCode == KeyEvent.KEYCODE_BUTTON_L2 -> pad.keyL2 = pressed
+            !sonyRaw && event.keyCode == KeyEvent.KEYCODE_BUTTON_R2 -> pad.keyR2 = pressed
             else -> {
                 val mask =
                     if (sonyRaw) sonyHidScanCodeToPs5Button(event.scanCode) else androidKeyToPs5Button(event.device?.vendorId ?: 0, event.keyCode)
@@ -144,22 +149,21 @@ class RetroPadMapper(
     fun motion(event: MotionEvent): Boolean {
         if (event.action != MotionEvent.ACTION_MOVE || event.source and InputDevice.SOURCE_JOYSTICK == 0) return false
         val pad = padFor(event.deviceId) ?: return true
-        pad.leftX = event.axis(MotionEvent.AXIS_X).stick()
-        pad.leftY = event.axis(MotionEvent.AXIS_Y).stick()
-        pad.rightX = event.axis(MotionEvent.AXIS_Z).stick()
-        pad.rightY = event.axis(MotionEvent.AXIS_RZ).stick()
-        pad.l2 = maxOf(event.axis(MotionEvent.AXIS_LTRIGGER), event.axis(MotionEvent.AXIS_BRAKE)) > TRIGGER_THRESHOLD
-        pad.r2 = maxOf(event.axis(MotionEvent.AXIS_RTRIGGER), event.axis(MotionEvent.AXIS_GAS)) > TRIGGER_THRESHOLD
-        var hat = 0
-        val hatX = event.axis(MotionEvent.AXIS_HAT_X)
-        val hatY = event.axis(MotionEvent.AXIS_HAT_Y)
-        if (hatX < -0.5f) hat = hat or Ps5ButtonMask.DPAD_LEFT
-        if (hatX > 0.5f) hat = hat or Ps5ButtonMask.DPAD_RIGHT
-        if (hatY < -0.5f) hat = hat or Ps5ButtonMask.DPAD_UP
-        if (hatY > 0.5f) hat = hat or Ps5ButtonMask.DPAD_DOWN
-        pad.hat = hat
-        emit(pad)
+        event.forEachPadSample(event.device?.usesSonyRawHidLayout() == true, deadZone(event.deviceId)) { _, x, y, rx, ry, l2, r2, hat ->
+            pad.leftX = x
+            pad.leftY = y
+            pad.rightX = rx
+            pad.rightY = ry
+            pad.l2 = l2 >= 128
+            pad.r2 = r2 >= 128
+            pad.hat = hat
+            emit(pad)
+        }
         return true
+    }
+
+    fun disconnect(deviceId: Int) {
+        pads.remove(deviceId)?.let { emit(Pad(it.port)) }
     }
 
     private fun padFor(deviceId: Int): Pad? =
@@ -194,19 +198,13 @@ class RetroPadMapper(
                 ps and DISK_CHORD == DISK_CHORD -> ps and DISK_CHORD.inv()
                 else -> ps
             }
-        sink(RetroPlayerInput(pad.port, RetroPad.fromPs5(buttons, pad.l2, pad.r2), pad.leftX, pad.leftY, pad.rightX, pad.rightY))
+        sink(RetroPlayerInput(pad.port, RetroPad.fromPs5(buttons, pad.l2 || pad.keyL2, pad.r2 || pad.keyR2), pad.leftX, pad.leftY, pad.rightX, pad.rightY))
     }
 
     private fun isGamepad(event: KeyEvent): Boolean = KeyEvent.isGamepadButton(event.keyCode)
 
-    private fun MotionEvent.axis(axis: Int): Float = getAxisValue(axis).coerceIn(-1f, 1f)
-
-    private fun Float.stick(): Int = (this * Short.MAX_VALUE).roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-
     companion object {
-        private const val SONY_VENDOR_ID = 0x054c
         internal const val DISK_CHORD = Ps5ButtonMask.L1 or Ps5ButtonMask.R1 or Ps5ButtonMask.CREATE
-        private const val TRIGGER_THRESHOLD = 0.5f
         private const val STICK_DPAD_THRESHOLD = Short.MAX_VALUE / 2
 
         /** Left stick pushed past half way acts as the D-pad. */

@@ -218,13 +218,23 @@ internal fun RetroSearchScreen(library: RetroLibrary, retro: RetroSnapshot, onPl
     var selected by remember { mutableStateOf<RetroGame?>(null) }
     var lastSelected by remember { mutableStateOf<RetroGame?>(null) }
     var visibleCount by remember { mutableStateOf(RETRO_PAGE_SIZE) }
-    val index = remember(retro.shelves) { RetroSearch.index(retro.shelves) }
-    val matches = remember(index, query) { RetroSearch.search(index, query) }
+    val shelves = retro.shelves
+    var prepared by remember(shelves) { mutableStateOf<List<RetroSearch.Entry>?>(null) }
+    LaunchedEffect(shelves) {
+        prepared = withContext(Dispatchers.Default) { RetroSearch.index(shelves) }
+    }
+    val index = prepared.orEmpty()
+    val needle = query
+    var matches by remember(index, needle) { mutableStateOf(emptyList<RetroGame>()) }
+    LaunchedEffect(index, needle) {
+        matches = withContext(Dispatchers.Default) { RetroSearch.search(index, needle) }
+    }
     BackHandler(enabled = selected != null) { selected = null }
 
     val game = selected
     val summary =
         when {
+            prepared == null -> "Préparation de la recherche…"
             index.isEmpty() -> retro.detail.ifEmpty { "Aucun jeu lu sur le NAS." }
             query.isBlank() -> "${index.size} jeux sur ${retro.shelves.size} consoles"
             else -> "${matches.size} sur ${index.size} jeux"

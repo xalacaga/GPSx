@@ -52,5 +52,5 @@ internal object RetroNative {
     external fun nativeStats(handle: Long): LongArray
 
     /** Stops the core, writes its save RAM and frees the handle. */
-    external fun nativeClose(handle: Long)
+    external fun nativeClose(handle: Long): Boolean
 }

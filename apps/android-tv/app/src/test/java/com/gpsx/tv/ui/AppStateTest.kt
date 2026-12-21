@@ -73,8 +73,10 @@ class AppStateTest {
         assertEquals(StreamQuality.HD_720, state.quality)
         state = reduce(state, UiAction.CycleQuality)
         assertEquals(StreamQuality.FULL_HD_1080, state.quality)
-        state = reduce(state, UiAction.CycleQuality)
-        assertEquals(StreamQuality.AUTO, state.quality)
+        for (quality in StreamQuality.entries.drop(3) + StreamQuality.AUTO) {
+            state = reduce(state, UiAction.CycleQuality)
+            assertEquals(quality, state.quality)
+        }
     }
 
     @Test

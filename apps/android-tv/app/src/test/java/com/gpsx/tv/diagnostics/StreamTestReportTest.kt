@@ -110,4 +110,20 @@ class StreamTestReportTest {
         assertEquals(60, text.lines().dropWhile { !it.startsWith("samples") }.drop(1).count(String::isNotBlank))
         assertEquals("results/odd.txt", reportPath("odd.txt"))
     }
+
+    @Test fun audioAndQueueMeasurements() {
+        val measured = samples(20).map {
+            it.copy(audioState = 3, audioDepthMs = 42, audioTargetMs = 40, videoQueueDepth = 2, videoQueueBytes = 901)
+        }
+        val summary = buildStreamTestReport(context, "a", "b", "fin", measured).getJSONObject("summary")
+        assertTrue(summary.getJSONObject("audio").getBoolean("everPlayed"))
+        assertEquals(2, summary.getInt("videoQueueP95"))
+        assertEquals(901, summary.getInt("videoQueueMaxBytes"))
+        assertEquals(42, summary.getInt("audioDepthP95Ms"))
+        assertEquals(40, summary.getInt("audioTargetMs"))
+        assertEquals(1.0, summary.getDouble("rttChangeP95Ms"), 0.0)
+        val old = buildStreamTestReport(context, "a", "b", "fin", samples(20)).getJSONObject("summary")
+        assertTrue(old.isNull("videoQueueP95"))
+        assertTrue(old.isNull("audioDepthP95Ms"))
+    }
 }
